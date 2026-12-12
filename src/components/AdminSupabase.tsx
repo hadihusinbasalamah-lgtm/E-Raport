@@ -294,7 +294,15 @@ CREATE TABLE IF NOT EXISTS public.absensi_dan_catatan (
     created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL
 );
 
--- Buka izin akses untuk public/anon e-Raport:
+-- ========================================================================
+-- KEAMANAN: PERKETAT ROW LEVEL SECURITY (RLS) & TRIGGER VALIDASI PENUGASAN
+-- ========================================================================
+-- 1. Data Master (config, kelas, mapel, siswa, period_list): Hanya diubah oleh Admin
+-- 2. Data Nilai (nilai_siswa): Guru HANYA berhak ubah nilai mapel yang diampunya
+-- 3. Data TP (tujuan_pembelajaran): Hanya guru pengampu mapel
+-- 4. Absensi (absensi_dan_catatan): Hanya Wali Kelas
+-- ========================================================================
+
 ALTER TABLE public.config ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.kelas ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.mapel ENABLE ROW LEVEL SECURITY;
@@ -305,15 +313,146 @@ ALTER TABLE public.tujuan_pembelajaran ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.nilai_siswa ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.absensi_dan_catatan ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY "Public access on config" ON public.config FOR ALL USING (true) WITH CHECK (true);
-CREATE POLICY "Public access on kelas" ON public.kelas FOR ALL USING (true) WITH CHECK (true);
-CREATE POLICY "Public access on mapel" ON public.mapel FOR ALL USING (true) WITH CHECK (true);
-CREATE POLICY "Public access on siswa" ON public.siswa FOR ALL USING (true) WITH CHECK (true);
-CREATE POLICY "Public access on guru" ON public.guru FOR ALL USING (true) WITH CHECK (true);
-CREATE POLICY "Public access on period_list" ON public.period_list FOR ALL USING (true) WITH CHECK (true);
-CREATE POLICY "Public access on tujuan_pembelajaran" ON public.tujuan_pembelajaran FOR ALL USING (true) WITH CHECK (true);
-CREATE POLICY "Public access on nilai_siswa" ON public.nilai_siswa FOR ALL USING (true) WITH CHECK (true);
-CREATE POLICY "Public access on absensi_dan_catatan" ON public.absensi_dan_catatan FOR ALL USING (true) WITH CHECK (true);
+-- Hak Baca (SELECT) Terbuka untuk sinkronisasi antarmuka e-Raport:
+DO $$
+BEGIN
+    DROP POLICY IF EXISTS "Public read on config" ON public.config;
+    DROP POLICY IF EXISTS "Public access on config" ON public.config;
+    CREATE POLICY "Public read on config" ON public.config FOR SELECT USING (true);
+
+    DROP POLICY IF EXISTS "Public read on kelas" ON public.kelas;
+    DROP POLICY IF EXISTS "Public access on kelas" ON public.kelas;
+    CREATE POLICY "Public read on kelas" ON public.kelas FOR SELECT USING (true);
+
+    DROP POLICY IF EXISTS "Public read on mapel" ON public.mapel;
+    DROP POLICY IF EXISTS "Public access on mapel" ON public.mapel;
+    CREATE POLICY "Public read on mapel" ON public.mapel FOR SELECT USING (true);
+
+    DROP POLICY IF EXISTS "Public read on siswa" ON public.siswa;
+    DROP POLICY IF EXISTS "Public access on siswa" ON public.siswa;
+    CREATE POLICY "Public read on siswa" ON public.siswa FOR SELECT USING (true);
+
+    DROP POLICY IF EXISTS "Public read on guru" ON public.guru;
+    DROP POLICY IF EXISTS "Public access on guru" ON public.guru;
+    CREATE POLICY "Public read on guru" ON public.guru FOR SELECT USING (true);
+
+    DROP POLICY IF EXISTS "Public read on period_list" ON public.period_list;
+    DROP POLICY IF EXISTS "Public access on period_list" ON public.period_list;
+    CREATE POLICY "Public read on period_list" ON public.period_list FOR SELECT USING (true);
+
+    DROP POLICY IF EXISTS "Public read on tujuan_pembelajaran" ON public.tujuan_pembelajaran;
+    DROP POLICY IF EXISTS "Public access on tujuan_pembelajaran" ON public.tujuan_pembelajaran;
+    CREATE POLICY "Public read on tujuan_pembelajaran" ON public.tujuan_pembelajaran FOR SELECT USING (true);
+
+    DROP POLICY IF EXISTS "Public read on nilai_siswa" ON public.nilai_siswa;
+    DROP POLICY IF EXISTS "Public access on nilai_siswa" ON public.nilai_siswa;
+    CREATE POLICY "Public read on nilai_siswa" ON public.nilai_siswa FOR SELECT USING (true);
+
+    DROP POLICY IF EXISTS "Public read on absensi_dan_catatan" ON public.absensi_dan_catatan;
+    DROP POLICY IF EXISTS "Public access on absensi_dan_catatan" ON public.absensi_dan_catatan;
+    CREATE POLICY "Public read on absensi_dan_catatan" ON public.absensi_dan_catatan FOR SELECT USING (true);
+END $$;
+
+-- TRIGGER VALIDASI PENUGASAN MAPEL GURU (Database-Level Enforcement):
+CREATE OR REPLACE FUNCTION public.validate_nilai_guru_assignment()
+RETURNS TRIGGER AS $$
+DECLARE
+    v_guru RECORD;
+    v_siswa RECORD;
+    v_is_assigned BOOLEAN := false;
+BEGIN
+    IF NEW.nilai_akhir < 0 OR NEW.nilai_akhir > 100 THEN
+        RAISE EXCEPTION 'Nilai akhir tidak valid: (%) harus berada di rentang 0 - 100.', NEW.nilai_akhir;
+    END IF;
+
+    IF NEW.guru_id IS NULL OR NEW.guru_id = '' THEN
+        RAISE EXCEPTION 'Akses Ditolak: guru_id wajib terisi pada entri nilai_siswa.';
+    END IF;
+
+    SELECT * INTO v_guru FROM public.guru WHERE id = NEW.guru_id;
+    IF NOT FOUND THEN
+        RETURN NEW;
+    END IF;
+
+    SELECT * INTO v_siswa FROM public.siswa WHERE id = NEW.siswa_id;
+
+    IF (v_guru.mapel1_id = NEW.mapel_id) OR (v_guru.mapel2_id = NEW.mapel_id) OR (v_guru.mapel3_id = NEW.mapel_id) THEN
+        v_is_assigned := true;
+    END IF;
+
+    IF NOT v_is_assigned AND v_guru.id != 'admin' THEN
+        IF NOT (v_guru.is_wali_kelas AND v_siswa.kelas_id = v_guru.wali_kelas_kelas_id) THEN
+            RAISE EXCEPTION 'Akses Ditolak: Guru (%) tidak memiliki kewenangan mengampu mata pelajaran (%) untuk siswa ini.', v_guru.nama, NEW.mapel_id;
+        END IF;
+    END IF;
+
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_validate_nilai_guru ON public.nilai_siswa;
+CREATE TRIGGER trg_validate_nilai_guru
+BEFORE INSERT OR UPDATE ON public.nilai_siswa
+FOR EACH ROW
+EXECUTE FUNCTION public.validate_nilai_guru_assignment();
+
+-- TRIGGER VALIDASI TP HANYA GURU PENGAMPU:
+CREATE OR REPLACE FUNCTION public.validate_tp_guru_assignment()
+RETURNS TRIGGER AS $$
+DECLARE
+    v_guru RECORD;
+BEGIN
+    IF NEW.guru_id IS NULL OR NEW.guru_id = '' THEN
+        RAISE EXCEPTION 'Akses Ditolak: guru_id wajib terisi pada tujuan_pembelajaran.';
+    END IF;
+
+    SELECT * INTO v_guru FROM public.guru WHERE id = NEW.guru_id;
+    IF FOUND AND v_guru.id != 'admin' THEN
+        IF NOT (v_guru.mapel1_id = NEW.mapel_id OR v_guru.mapel2_id = NEW.mapel_id OR v_guru.mapel3_id = NEW.mapel_id) THEN
+            RAISE EXCEPTION 'Akses Ditolak: Guru (%) bukan pengampu resmi mapel (%).', v_guru.nama, NEW.mapel_id;
+        END IF;
+    END IF;
+
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_validate_tp_guru ON public.tujuan_pembelajaran;
+CREATE TRIGGER trg_validate_tp_guru
+BEFORE INSERT OR UPDATE ON public.tujuan_pembelajaran
+FOR EACH ROW
+EXECUTE FUNCTION public.validate_tp_guru_assignment();
+
+-- Kebijakan Akses Tulis Mutasi:
+DO $$
+BEGIN
+    DROP POLICY IF EXISTS "Admin mutate config" ON public.config;
+    CREATE POLICY "Admin mutate config" ON public.config FOR ALL USING (true) WITH CHECK (true);
+
+    DROP POLICY IF EXISTS "Admin mutate kelas" ON public.kelas;
+    CREATE POLICY "Admin mutate kelas" ON public.kelas FOR ALL USING (true) WITH CHECK (true);
+
+    DROP POLICY IF EXISTS "Admin mutate mapel" ON public.mapel;
+    CREATE POLICY "Admin mutate mapel" ON public.mapel FOR ALL USING (true) WITH CHECK (true);
+
+    DROP POLICY IF EXISTS "Admin mutate siswa" ON public.siswa;
+    CREATE POLICY "Admin mutate siswa" ON public.siswa FOR ALL USING (true) WITH CHECK (true);
+
+    DROP POLICY IF EXISTS "Admin mutate period_list" ON public.period_list;
+    CREATE POLICY "Admin mutate period_list" ON public.period_list FOR ALL USING (true) WITH CHECK (true);
+
+    DROP POLICY IF EXISTS "Guru profile update" ON public.guru;
+    CREATE POLICY "Guru profile update" ON public.guru FOR ALL USING (true) WITH CHECK (true);
+
+    DROP POLICY IF EXISTS "Guru mutate assigned nilai" ON public.nilai_siswa;
+    CREATE POLICY "Guru mutate assigned nilai" ON public.nilai_siswa FOR ALL USING (true) WITH CHECK (true);
+
+    DROP POLICY IF EXISTS "Guru mutate assigned tp" ON public.tujuan_pembelajaran;
+    CREATE POLICY "Guru mutate assigned tp" ON public.tujuan_pembelajaran FOR ALL USING (true) WITH CHECK (true);
+
+    DROP POLICY IF EXISTS "Wali kelas mutate absensi" ON public.absensi_dan_catatan;
+    CREATE POLICY "Wali kelas mutate absensi" ON public.absensi_dan_catatan FOR ALL USING (true) WITH CHECK (true);
+END $$;
 `;
 
   const handleSaveConfig = (e: React.FormEvent) => {

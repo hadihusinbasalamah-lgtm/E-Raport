@@ -3,15 +3,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useMemo, useRef } from 'react';
+import React, { useState, useMemo } from 'react';
 import * as XLSX from 'xlsx';
 import { SchemaDatabase, NilaiSiswa, formatTipeUjian, Siswa, Kelas, Mapel, Guru } from '../types';
 import { compareKelasNama, sortKelasList, parseKelasInfo } from '../utils/kelasOrder';
+import { getSubjectPriority, sortAndDistributeMapel } from '../utils/mapelOrder';
 import { 
   CheckSquare, FileSpreadsheet, Download, Printer, Search, Filter, 
   Users, BookOpen, GraduationCap, CheckCircle2, AlertTriangle, Clock, 
   ChevronDown, ChevronUp, Eye, EyeOff, Sparkles, ArrowRight, Info, 
-  Layers, RefreshCw, BarChart2, ShieldCheck, ArrowUpDown
+  Layers, RefreshCw, BarChart2, ShieldCheck, ArrowUpDown, Award
 } from 'lucide-react';
 
 interface AdminCekNilaiProps {
@@ -55,7 +56,45 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
   const [viewMode, setViewMode] = useState<'both' | 'asli' | 'konversi'>('both');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'GRADED' | 'UNGRADED'>('ALL');
   const [searchTerm, setSearchTerm] = useState<string>('');
-  const [activeTabSubView, setActiveTabSubView] = useState<'detail' | 'matriks'>('detail');
+  const [activeTabSubView, setActiveTabSubView] = useState<'detail' | 'matriks' | 'paralel'>('detail');
+
+  // Parallel Jenjang Report States
+  const availableJenjangList = useMemo(() => {
+    const map = new Map<string, { num: number; str: string }>();
+    currentKelas.forEach(k => {
+      const info = parseKelasInfo(k.nama);
+      if (info.jenjangNum !== 999) {
+        map.set(String(info.jenjangNum), { num: info.jenjangNum, str: info.jenjangStr });
+      }
+    });
+    if (map.size === 0) {
+      return [
+        { num: 7, str: 'VII' },
+        { num: 8, str: 'VIII' },
+        { num: 9, str: 'IX' }
+      ];
+    }
+    return Array.from(map.values()).sort((a, b) => a.num - b.num);
+  }, [currentKelas]);
+
+  const [paralelJenjangNum, setParalelJenjangNum] = useState<string>(() => {
+    const firstKelas = currentKelas[0];
+    if (firstKelas) {
+      const parsed = parseKelasInfo(firstKelas.nama);
+      if (parsed.jenjangNum !== 999) return String(parsed.jenjangNum);
+    }
+    return '7';
+  });
+  const [paralelMode, setParalelMode] = useState<'mapel' | 'semua_mapel'>('mapel');
+  const [paralelSortByRank, setParalelSortByRank] = useState<boolean>(false);
+  const [paralelExcludePaiTahfidz, setParalelExcludePaiTahfidz] = useState<boolean>(false);
+
+  // Sync paralelJenjangNum when user clicks Tingkat filter 7/8/9
+  React.useEffect(() => {
+    if (selectedTingkat !== 'ALL') {
+      setParalelJenjangNum(selectedTingkat);
+    }
+  }, [selectedTingkat]);
 
   // Filtered classes according to selected tingkat (7, 8, 9)
   const filteredKelasList = useMemo(() => {
@@ -339,6 +378,382 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
     return matrix;
   }, [activePeriod, currentKelas, currentMapels, currentSiswa, currentGurus, allNilai, selectedTingkat]);
 
+  // =========================================================================
+  // PARALEL PER JENJANG DATA COMPUTATIONS
+  // =========================================================================
+  const paralelJenjangStr = useMemo(() => {
+    const found = availableJenjangList.find(j => String(j.num) === paralelJenjangNum);
+    if (found) return found.str;
+    if (paralelJenjangNum === '7') return 'VII';
+    if (paralelJenjangNum === '8') return 'VIII';
+    if (paralelJenjangNum === '9') return 'IX';
+    return paralelJenjangNum;
+  }, [availableJenjangList, paralelJenjangNum]);
+
+  const paralelClasses = useMemo(() => {
+    return currentKelas.filter(k => String(parseKelasInfo(k.nama).jenjangNum) === paralelJenjangNum);
+  }, [currentKelas, paralelJenjangNum]);
+
+  const paralelStudents = useMemo(() => {
+    const list: { student: Siswa; kelas: Kelas }[] = [];
+    paralelClasses.forEach(kls => {
+      const classStudents = currentSiswa
+        .filter(s => s.kelasId === kls.id)
+        .sort((a, b) => {
+          const noA = a.noAbsen !== undefined && a.noAbsen !== null ? a.noAbsen : 999999;
+          const noB = b.noAbsen !== undefined && b.noAbsen !== null ? b.noAbsen : 999999;
+          if (noA !== noB) return noA - noB;
+          return a.nama.localeCompare(b.nama);
+        });
+      classStudents.forEach(student => list.push({ student, kelas: kls }));
+    });
+    return list;
+  }, [paralelClasses, currentSiswa]);
+
+  const findTeacherForKelasMapel = (kelasId: string, mapelId: string): Guru | undefined => {
+    return currentGurus.find(g => {
+      const c1 = g.mapel1KelasIds && g.mapel1KelasIds.length > 0 ? g.mapel1KelasIds : (g.mapel1KelasId ? [g.mapel1KelasId] : []);
+      if (g.mapel1Id === mapelId && c1.includes(kelasId)) return true;
+      const c2 = g.mapel2KelasIds && g.mapel2KelasIds.length > 0 ? g.mapel2KelasIds : (g.mapel2KelasId ? [g.mapel2KelasId] : []);
+      if (g.mapel2Id === mapelId && c2.includes(kelasId)) return true;
+      const c3 = g.mapel3KelasIds && g.mapel3KelasIds.length > 0 ? g.mapel3KelasIds : (g.mapel3KelasId ? [g.mapel3KelasId] : []);
+      if (g.mapel3Id === mapelId && c3.includes(kelasId)) return true;
+      return false;
+    });
+  };
+
+  // Mode A: Paralel per Mata Pelajaran dalam 1 Jenjang
+  const paralelPerMapelData = useMemo(() => {
+    if (!activePeriod || !selectedMapelId) {
+      return {
+        rows: [] as any[],
+        classSummaries: [] as any[],
+        hasTp3: false,
+        hasTp4: false,
+        overallStats: { totalSiswa: 0, gradedCount: 0, avgAsli: 0, avgAkhir: 0, minAkhir: 0, maxAkhir: 0 }
+      };
+    }
+
+    const activeMapelObj = currentMapels.find(m => m.id === selectedMapelId);
+    const activeMapelNameLower = activeMapelObj?.nama.trim().toLowerCase() || '';
+
+    const findGradeRecord = (studentId: string): NilaiSiswa | undefined => {
+      return allNilai.find(n => {
+        if (n.siswaId !== studentId) return false;
+        if (activePeriod.id && n.periodeId && n.periodeId !== activePeriod.id) return false;
+        if (n.mapelId === selectedMapelId) return true;
+        if (activeMapelNameLower) {
+          const m = currentMapels.find(mp => mp.id === n.mapelId) || db.mapel.find(mp => mp.id === n.mapelId);
+          return Boolean(m && m.nama.trim().toLowerCase() === activeMapelNameLower);
+        }
+        return false;
+      });
+    };
+
+    const rawRows = paralelStudents.map(({ student, kelas }, idx) => {
+      const record = findGradeRecord(student.id);
+      const tp1Asli = record?.tp1NilaiAsli ?? (record?.tp1Nilai !== undefined ? record.tp1Nilai : '');
+      const tp1Konversi = record?.tp1Nilai ?? (record?.tp1NilaiAsli !== undefined ? record.tp1NilaiAsli : '');
+      const tp2Asli = record?.tp2NilaiAsli ?? (record?.tp2Nilai !== undefined ? record.tp2Nilai : '');
+      const tp2Konversi = record?.tp2Nilai ?? (record?.tp2NilaiAsli !== undefined ? record.tp2NilaiAsli : '');
+      const tp3Asli = record?.tp3NilaiAsli ?? (record?.tp3Nilai !== undefined ? record.tp3Nilai : '');
+      const tp3Konversi = record?.tp3Nilai ?? (record?.tp3NilaiAsli !== undefined ? record.tp3NilaiAsli : '');
+      const tp4Asli = record?.tp4NilaiAsli ?? (record?.tp4Nilai !== undefined ? record.tp4Nilai : '');
+      const tp4Konversi = record?.tp4Nilai ?? (record?.tp4NilaiAsli !== undefined ? record.tp4NilaiAsli : '');
+      const ujianAsli = record?.nilaiUjianAsli ?? (record?.nilaiUjian !== undefined ? record.nilaiUjian : '');
+      const ujianKonversi = record?.nilaiUjian ?? (record?.nilaiUjianAsli !== undefined ? record.nilaiUjianAsli : '');
+      const nilaiAkhir = typeof record?.nilaiAkhir === 'number' && record.nilaiAkhir > 0 ? record.nilaiAkhir : '';
+
+      return {
+        seqNo: idx + 1,
+        noAbsen: student.noAbsen ?? '-',
+        student,
+        kelas,
+        tp1Asli,
+        tp1Konversi,
+        tp2Asli,
+        tp2Konversi,
+        tp3Asli,
+        tp3Konversi,
+        tp4Asli,
+        tp4Konversi,
+        ujianAsli,
+        ujianKonversi,
+        nilaiAkhir,
+        capaian: record?.capaianKompetensi || '',
+        rank: 0
+      };
+    });
+
+    // Compute parallel rank for this subject
+    const gradedSorted = [...rawRows]
+      .filter(r => typeof r.nilaiAkhir === 'number' && r.nilaiAkhir > 0)
+      .sort((a, b) => (b.nilaiAkhir as number) - (a.nilaiAkhir as number));
+    const rankByStudentId: Record<string, number> = {};
+    let currentRank = 1;
+    gradedSorted.forEach((r, i) => {
+      if (i > 0 && r.nilaiAkhir !== gradedSorted[i - 1].nilaiAkhir) {
+        currentRank = i + 1;
+      }
+      rankByStudentId[r.student.id] = currentRank;
+    });
+    rawRows.forEach(r => {
+      r.rank = rankByStudentId[r.student.id] || 0;
+    });
+
+    const hasTp3 = rawRows.some(r => (typeof r.tp3Asli === 'number' && r.tp3Asli > 0) || (typeof r.tp3Konversi === 'number' && r.tp3Konversi > 0));
+    const hasTp4 = rawRows.some(r => (typeof r.tp4Asli === 'number' && r.tp4Asli > 0) || (typeof r.tp4Konversi === 'number' && r.tp4Konversi > 0));
+
+    // Per-class summaries
+    const classSummaries = paralelClasses.map(kls => {
+      const klsRows = rawRows.filter(r => r.kelas.id === kls.id);
+      const teacher = findTeacherForKelasMapel(kls.id, selectedMapelId);
+      const akhirList = klsRows.map(r => r.nilaiAkhir).filter((v): v is number => typeof v === 'number' && v > 0);
+      const rawList: number[] = [];
+      klsRows.forEach(r => {
+        [r.tp1Asli, r.tp2Asli, r.tp3Asli, r.tp4Asli, r.ujianAsli].forEach(v => {
+          if (typeof v === 'number' && v > 0) rawList.push(v);
+        });
+      });
+
+      return {
+        kelas: kls,
+        teacherName: teacher?.nama || '-',
+        totalSiswa: klsRows.length,
+        gradedCount: akhirList.length,
+        avgAsli: rawList.length > 0 ? Number((rawList.reduce((a, b) => a + b, 0) / rawList.length).toFixed(1)) : 0,
+        avgAkhir: akhirList.length > 0 ? Number((akhirList.reduce((a, b) => a + b, 0) / akhirList.length).toFixed(1)) : 0,
+        minAkhir: akhirList.length > 0 ? Math.min(...akhirList) : 0,
+        maxAkhir: akhirList.length > 0 ? Math.max(...akhirList) : 0
+      };
+    });
+
+    // Overall jenjang stats
+    const allAkhir = rawRows.map(r => r.nilaiAkhir).filter((v): v is number => typeof v === 'number' && v > 0);
+    const allRaw: number[] = [];
+    rawRows.forEach(r => {
+      [r.tp1Asli, r.tp2Asli, r.tp3Asli, r.tp4Asli, r.ujianAsli].forEach(v => {
+        if (typeof v === 'number' && v > 0) allRaw.push(v);
+      });
+    });
+
+    const filteredRows = rawRows.filter(r => {
+      if (!searchTerm.trim()) return true;
+      const q = searchTerm.toLowerCase();
+      return (
+        r.student.nama.toLowerCase().includes(q) ||
+        (r.student.nis || '').toLowerCase().includes(q) ||
+        r.kelas.nama.toLowerCase().includes(q)
+      );
+    });
+
+    const displayRows = paralelSortByRank
+      ? [...filteredRows].sort((a, b) => {
+          const valA = typeof a.nilaiAkhir === 'number' ? a.nilaiAkhir : -1;
+          const valB = typeof b.nilaiAkhir === 'number' ? b.nilaiAkhir : -1;
+          if (valB !== valA) return valB - valA;
+          const kComp = compareKelasNama(a.kelas.nama, b.kelas.nama);
+          if (kComp !== 0) return kComp;
+          return a.student.nama.localeCompare(b.student.nama);
+        })
+      : filteredRows;
+
+    return {
+      rows: displayRows,
+      classSummaries,
+      hasTp3,
+      hasTp4,
+      overallStats: {
+        totalSiswa: rawRows.length,
+        gradedCount: allAkhir.length,
+        avgAsli: allRaw.length > 0 ? Number((allRaw.reduce((a, b) => a + b, 0) / allRaw.length).toFixed(1)) : 0,
+        avgAkhir: allAkhir.length > 0 ? Number((allAkhir.reduce((a, b) => a + b, 0) / allAkhir.length).toFixed(1)) : 0,
+        minAkhir: allAkhir.length > 0 ? Math.min(...allAkhir) : 0,
+        maxAkhir: allAkhir.length > 0 ? Math.max(...allAkhir) : 0
+      }
+    };
+  }, [activePeriod, selectedMapelId, currentMapels, db.mapel, allNilai, paralelStudents, paralelClasses, currentGurus, searchTerm, paralelSortByRank]);
+
+  // Mode B: Leger & Peringkat Paralel Semua Mapel dalam 1 Jenjang
+  const paralelSubjects = useMemo(() => {
+    const raw: Mapel[] = [];
+    const seen = new Set<string>();
+    (currentMapels || []).forEach(m => {
+      if (!seen.has(m.id)) {
+        seen.add(m.id);
+        raw.push(m);
+      }
+    });
+    (db.mapel || []).forEach(m => {
+      if (!seen.has(m.id)) {
+        seen.add(m.id);
+        raw.push(m);
+      }
+    });
+
+    if (paralelExcludePaiTahfidz) {
+      return raw
+        .filter(mapel => {
+          const l = mapel.nama.toLowerCase();
+          const isPai = l.includes('pai') || l.includes('pendidikan agama islam') || l.includes('agama islam') || l.startsWith('pai');
+          const isTahfidz = l.includes('tahfidz') || l.includes('tahfidh') || l.includes('alqur') || l.includes('qur\'an') || l.includes('quran');
+          return !isPai && !isTahfidz;
+        })
+        .sort((a, b) => {
+          const pA = getSubjectPriority(a, false, db.mapel);
+          const pB = getSubjectPriority(b, false, db.mapel);
+          if (pA !== pB) return pA - pB;
+          return a.nama.localeCompare(b.nama);
+        });
+    }
+
+    const { sortedUmum, sortedYayasan } = sortAndDistributeMapel(raw, db.mapel);
+    return [...sortedUmum, ...sortedYayasan];
+  }, [currentMapels, db.mapel, paralelExcludePaiTahfidz]);
+
+  const paralelLegerData = useMemo(() => {
+    if (!activePeriod) {
+      return {
+        rows: [] as any[],
+        subjectAverages: {} as Record<string, number>,
+        overallAverage: 0,
+        classSummaries: [] as any[]
+      };
+    }
+
+    const getStudentMapelGrade = (student: Siswa, mapel: Mapel): number | undefined => {
+      const gradeId = `${activePeriod.id}_${student.id}_${mapel.id}`;
+      const mapelNameLower = mapel.nama.trim().toLowerCase();
+      const rec = allNilai.find(n =>
+        n.id === gradeId ||
+        (n.siswaId === student.id &&
+          (!n.periodeId || n.periodeId === activePeriod.id) &&
+          (n.mapelId === mapel.id ||
+            currentMapels.find(m => m.id === n.mapelId)?.nama.trim().toLowerCase() === mapelNameLower ||
+            db.mapel.find(m => m.id === n.mapelId)?.nama.trim().toLowerCase() === mapelNameLower))
+      );
+
+      let resolved: number | undefined;
+      if (rec) {
+        if (typeof rec.nilaiAkhir === 'number' && rec.nilaiAkhir > 0) resolved = rec.nilaiAkhir;
+        else if (typeof rec.nilaiUjian === 'number' && rec.nilaiUjian > 0) resolved = rec.nilaiUjian;
+        else if (typeof rec.nilaiUjianAsli === 'number' && rec.nilaiUjianAsli > 0) resolved = rec.nilaiUjianAsli;
+        else if (typeof rec.nilaiAkhir === 'number') resolved = rec.nilaiAkhir;
+      }
+
+      if (resolved === undefined) {
+        const isTahfidz = mapelNameLower.includes('tahfidz') || mapelNameLower.includes('qur\'an') || mapelNameLower.includes('quran');
+        if (isTahfidz) {
+          const att = (db.absensiDanCatatan || []).find(a => a.periodeId === activePeriod.id && a.siswaId === student.id);
+          const extra = att?.ekstrakurikuler?.find(e => e.nama.toLowerCase().includes('tahfidz') || e.nama.toLowerCase().includes('qur\'an'));
+          if (extra) {
+            if (extra.nilai === 'A') resolved = 90;
+            else if (extra.nilai === 'B') resolved = 82;
+            else if (extra.nilai === 'C') resolved = 75;
+          }
+        }
+      }
+      return resolved;
+    };
+
+    const baseRows = paralelStudents.map(({ student, kelas }) => {
+      const grades: Record<string, number> = {};
+      let totalScore = 0;
+      let gradedCount = 0;
+
+      paralelSubjects.forEach(m => {
+        const val = getStudentMapelGrade(student, m);
+        if (typeof val === 'number') {
+          grades[m.id] = val;
+          totalScore += val;
+          gradedCount++;
+        }
+      });
+
+      const averageScore = gradedCount > 0 ? Number((totalScore / gradedCount).toFixed(2)) : 0;
+      return {
+        student,
+        kelas,
+        grades,
+        totalScore,
+        averageScore,
+        gradedCount,
+        rank: 0
+      };
+    });
+
+    // Rank across entire jenjang by totalScore
+    const ranked = [...baseRows].sort((a, b) => {
+      if (b.totalScore !== a.totalScore) return b.totalScore - a.totalScore;
+      return b.averageScore - a.averageScore;
+    });
+    const rankMap: Record<string, number> = {};
+    let curRank = 1;
+    ranked.forEach((r, i) => {
+      if (i > 0 && r.totalScore < ranked[i - 1].totalScore) {
+        curRank = i + 1;
+      }
+      rankMap[r.student.id] = r.gradedCount > 0 ? curRank : 0;
+    });
+    baseRows.forEach(r => {
+      r.rank = rankMap[r.student.id] || 0;
+    });
+
+    // Subject averages across entire jenjang
+    const subjectAverages: Record<string, number> = {};
+    paralelSubjects.forEach(m => {
+      const vals = baseRows.map(r => r.grades[m.id]).filter((v): v is number => typeof v === 'number');
+      subjectAverages[m.id] = vals.length > 0 ? Number((vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(1)) : 0;
+    });
+
+    const gradedStudents = baseRows.filter(r => r.gradedCount > 0);
+    const overallAverage = gradedStudents.length > 0
+      ? Number((gradedStudents.reduce((a, b) => a + b.averageScore, 0) / gradedStudents.length).toFixed(2))
+      : 0;
+
+    // Class summaries within jenjang
+    const classSummaries = paralelClasses.map(kls => {
+      const kRows = baseRows.filter(r => r.kelas.id === kls.id && r.gradedCount > 0);
+      const avg = kRows.length > 0
+        ? Number((kRows.reduce((a, b) => a + b.averageScore, 0) / kRows.length).toFixed(2))
+        : 0;
+      const top = [...kRows].sort((a, b) => b.totalScore - a.totalScore)[0];
+      return {
+        kelas: kls,
+        totalSiswa: baseRows.filter(r => r.kelas.id === kls.id).length,
+        gradedCount: kRows.length,
+        average: avg,
+        topStudentName: top?.student.nama || '-',
+        topScore: top?.totalScore || 0
+      };
+    });
+
+    const filtered = baseRows.filter(r => {
+      if (!searchTerm.trim()) return true;
+      const q = searchTerm.toLowerCase();
+      return (
+        r.student.nama.toLowerCase().includes(q) ||
+        (r.student.nis || '').toLowerCase().includes(q) ||
+        r.kelas.nama.toLowerCase().includes(q)
+      );
+    });
+
+    const displayRows = paralelSortByRank
+      ? [...filtered].sort((a, b) => {
+          if (b.totalScore !== a.totalScore) return b.totalScore - a.totalScore;
+          if (b.averageScore !== a.averageScore) return b.averageScore - a.averageScore;
+          return compareKelasNama(a.kelas.nama, b.kelas.nama);
+        })
+      : filtered;
+
+    return {
+      rows: displayRows,
+      subjectAverages,
+      overallAverage,
+      classSummaries
+    };
+  }, [activePeriod, allNilai, currentMapels, db.mapel, db.absensiDanCatatan, paralelStudents, paralelSubjects, paralelClasses, searchTerm, paralelSortByRank]);
+
   // Export Table to Excel (.xlsx)
   const handleExportExcel = () => {
     if (!activeKelas || !activeMapel || detailedRows.length === 0) {
@@ -417,9 +832,126 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
     XLSX.writeFile(wb, `Rekap_Nilai_${safeKelas}_${safeMapel}.xlsx`);
   };
 
-  // Print execution method
-  const handlePrint = () => {
-    const printArea = document.getElementById('admin-print-nilai-area');
+  // Export Paralel Jenjang to Excel (.xlsx)
+  const handleExportParalelExcel = () => {
+    if (paralelMode === 'mapel') {
+      if (!activeMapel || paralelPerMapelData.rows.length === 0) {
+        return;
+      }
+
+      const headers: string[] = ["No", "Peringkat", "Kelas", "NIS", "Nama Siswa"];
+      if (viewMode === 'both' || viewMode === 'asli') headers.push("TP1 Asli");
+      if (viewMode === 'both' || viewMode === 'konversi') headers.push("TP1 Rapor");
+      if (viewMode === 'both' || viewMode === 'asli') headers.push("TP2 Asli");
+      if (viewMode === 'both' || viewMode === 'konversi') headers.push("TP2 Rapor");
+      if (paralelPerMapelData.hasTp3) {
+        if (viewMode === 'both' || viewMode === 'asli') headers.push("TP3 Asli");
+        if (viewMode === 'both' || viewMode === 'konversi') headers.push("TP3 Rapor");
+      }
+      if (paralelPerMapelData.hasTp4) {
+        if (viewMode === 'both' || viewMode === 'asli') headers.push("TP4 Asli");
+        if (viewMode === 'both' || viewMode === 'konversi') headers.push("TP4 Rapor");
+      }
+      if (viewMode === 'both' || viewMode === 'asli') headers.push("Ujian Asli");
+      if (viewMode === 'both' || viewMode === 'konversi') headers.push("Ujian Rapor");
+      headers.push("Nilai Akhir");
+
+      const dataRows = paralelPerMapelData.rows.map((r, idx) => {
+        const row: (string | number)[] = [
+          idx + 1,
+          r.rank > 0 ? r.rank : '-',
+          r.kelas.nama,
+          r.student.nis || '-',
+          r.student.nama
+        ];
+        if (viewMode === 'both' || viewMode === 'asli') row.push(r.tp1Asli !== '' ? r.tp1Asli : '-');
+        if (viewMode === 'both' || viewMode === 'konversi') row.push(r.tp1Konversi !== '' ? r.tp1Konversi : '-');
+        if (viewMode === 'both' || viewMode === 'asli') row.push(r.tp2Asli !== '' ? r.tp2Asli : '-');
+        if (viewMode === 'both' || viewMode === 'konversi') row.push(r.tp2Konversi !== '' ? r.tp2Konversi : '-');
+        if (paralelPerMapelData.hasTp3) {
+          if (viewMode === 'both' || viewMode === 'asli') row.push(r.tp3Asli !== '' ? r.tp3Asli : '-');
+          if (viewMode === 'both' || viewMode === 'konversi') row.push(r.tp3Konversi !== '' ? r.tp3Konversi : '-');
+        }
+        if (paralelPerMapelData.hasTp4) {
+          if (viewMode === 'both' || viewMode === 'asli') row.push(r.tp4Asli !== '' ? r.tp4Asli : '-');
+          if (viewMode === 'both' || viewMode === 'konversi') row.push(r.tp4Konversi !== '' ? r.tp4Konversi : '-');
+        }
+        if (viewMode === 'both' || viewMode === 'asli') row.push(r.ujianAsli !== '' ? r.ujianAsli : '-');
+        if (viewMode === 'both' || viewMode === 'konversi') row.push(r.ujianKonversi !== '' ? r.ujianKonversi : '-');
+        row.push(r.nilaiAkhir !== '' ? r.nilaiAkhir : '-');
+        return row;
+      });
+
+      const titleBlock = [
+        [`SMP AL IRSYAD SURAKARTA - HASIL NILAI PARALEL JENJANG ${paralelJenjangStr}`],
+        [`Mata Pelajaran: ${activeMapel.nama}`, `Tahun Ajaran: ${activePeriod?.tahunAjaran || '-'} (${activePeriod?.semester || '-'})`],
+        [`Jenis Penilaian: ${formatTipeUjian(activePeriod?.tipeUjian) || '-'}`, `Total Siswa Jenjang: ${paralelPerMapelData.overallStats.totalSiswa}`],
+        []
+      ];
+
+      const wb = XLSX.utils.book_new();
+      const ws = XLSX.utils.aoa_to_sheet([...titleBlock, headers, ...dataRows]);
+      XLSX.utils.book_append_sheet(wb, ws, `Paralel_${paralelJenjangStr}`);
+
+      const summaryHeaders = ["Kelas", "Guru Pengampu", "Jumlah Siswa", "Terisi", "Rerata Asli", "Rerata Rapor", "Min", "Max"];
+      const summaryRows = paralelPerMapelData.classSummaries.map(cs => [
+        cs.kelas.nama,
+        cs.teacherName,
+        cs.totalSiswa,
+        cs.gradedCount,
+        cs.avgAsli || '-',
+        cs.avgAkhir || '-',
+        cs.minAkhir || '-',
+        cs.maxAkhir || '-'
+      ]);
+      const wsSummary = XLSX.utils.aoa_to_sheet([summaryHeaders, ...summaryRows]);
+      XLSX.utils.book_append_sheet(wb, wsSummary, `Ringkasan_Kelas_${paralelJenjangStr}`);
+
+      const safeMapel = activeMapel.nama.replace(/[^a-zA-Z0-9]/g, '_');
+      XLSX.writeFile(wb, `Paralel_Jenjang_${paralelJenjangStr}_${safeMapel}.xlsx`);
+    } else {
+      if (paralelLegerData.rows.length === 0) {
+        return;
+      }
+
+      const headers = [
+        "No",
+        "Peringkat Paralel",
+        "Kelas",
+        "NIS",
+        "Nama Siswa",
+        ...paralelSubjects.map(m => m.nama),
+        "Total Nilai",
+        "Rata-Rata"
+      ];
+
+      const dataRows = paralelLegerData.rows.map((r, idx) => [
+        idx + 1,
+        r.rank > 0 ? r.rank : '-',
+        r.kelas.nama,
+        r.student.nis || '-',
+        r.student.nama,
+        ...paralelSubjects.map(m => r.grades[m.id] ?? '-'),
+        r.totalScore,
+        r.averageScore
+      ]);
+
+      const titleBlock = [
+        [`SMP AL IRSYAD SURAKARTA - LEGER & PERINGKAT PARALEL JENJANG ${paralelJenjangStr}`],
+        [`Tahun Ajaran: ${activePeriod?.tahunAjaran || '-'} (${activePeriod?.semester || '-'})`, `Penilaian: ${formatTipeUjian(activePeriod?.tipeUjian) || '-'}`],
+        []
+      ];
+
+      const wb = XLSX.utils.book_new();
+      const ws = XLSX.utils.aoa_to_sheet([...titleBlock, headers, ...dataRows]);
+      XLSX.utils.book_append_sheet(wb, ws, `Peringkat_Paralel_${paralelJenjangStr}`);
+      XLSX.writeFile(wb, `Hasil_Paralel_Semua_Mapel_Jenjang_${paralelJenjangStr}.xlsx`);
+    }
+  };
+
+  // Print execution method (single class OR parallel jenjang)
+  const executePrintElement = (elementId: string) => {
+    const printArea = document.getElementById(elementId);
     if (!printArea) return;
 
     const existingHelper = document.getElementById('print-helper-area');
@@ -470,8 +1002,8 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
           border: 1px solid #000000 !important;
         }
         th, td {
-          padding: 4px 5px !important;
-          font-size: 9px !important;
+          padding: 3.5px 4px !important;
+          font-size: 8.5px !important;
           color: #000000 !important;
         }
         th {
@@ -481,6 +1013,9 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
         }
         .table-no-border, .table-no-border tr, .table-no-border td {
           border: none !important;
+        }
+        .print-no-break {
+          break-inside: avoid !important;
         }
       }
     `;
@@ -496,6 +1031,9 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
       }, 500);
     }, 100);
   };
+
+  const handlePrint = () => executePrintElement('admin-print-nilai-area');
+  const handlePrintParalel = () => executePrintElement('admin-print-paralel-area');
 
   return (
     <div className="space-y-6">
@@ -513,13 +1051,13 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
               </h2>
             </div>
             <p className="text-xs text-slate-500 leading-relaxed max-w-2xl">
-              Pemeriksaan komprehensif input nilai siswa — tinjau perbandingan <strong>Nilai Asli</strong> (skor murni guru) vs <strong>Nilai Konversi</strong> (katrol/skala rapor), nilai akhir, dan capaian kompetensi seluruh kelas.
+              Pemeriksaan komprehensif input nilai siswa — tinjau perbandingan <strong>Nilai Asli</strong> (skor murni guru) vs <strong>Nilai Konversi</strong> (katrol/skala rapor), nilai akhir, serta cetak hasil paralel berdasarkan jenjang.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto">
-            {/* View Mode Switcher: Detail vs Matriks */}
-            <div className="bg-slate-100 p-1 rounded-xl flex items-center text-xs font-bold text-slate-600">
+            {/* View Mode Switcher: Detail vs Matriks vs Paralel Jenjang */}
+            <div className="bg-slate-100 p-1 rounded-xl flex items-center flex-wrap text-xs font-bold text-slate-600">
               <button
                 type="button"
                 onClick={() => setActiveTabSubView('detail')}
@@ -542,7 +1080,19 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
                 }`}
               >
                 <BarChart2 className="w-3.5 h-3.5 text-blue-600" />
-                <span>Matriks Rekap Semua Kelas</span>
+                <span>Matriks Rekap</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTabSubView('paralel')}
+                className={`px-3 py-1.5 rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
+                  activeTabSubView === 'paralel'
+                    ? 'bg-white text-indigo-900 shadow-2xs font-extrabold'
+                    : 'hover:text-slate-900'
+                }`}
+              >
+                <Award className="w-3.5 h-3.5 text-indigo-600" />
+                <span>Hasil Paralel Jenjang</span>
               </button>
             </div>
 
@@ -561,10 +1111,35 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
                   type="button"
                   onClick={handlePrint}
                   className="px-3.5 py-2 bg-slate-800 hover:bg-slate-900 text-white font-bold rounded-xl text-xs flex items-center gap-1.5 shadow-2xs transition active:scale-95 cursor-pointer"
-                  title="Cetak format cetak resmi"
+                  title="Cetak format cetak resmi per kelas"
                 >
                   <Printer className="w-3.5 h-3.5" />
                   <span>Cetak Rekap</span>
+                </button>
+              </>
+            )}
+
+            {activeTabSubView === 'paralel' && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleExportParalelExcel}
+                  disabled={paralelMode === 'mapel' ? paralelPerMapelData.rows.length === 0 : paralelLegerData.rows.length === 0}
+                  className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold rounded-xl text-xs flex items-center gap-1.5 shadow-2xs transition active:scale-95 cursor-pointer"
+                  title="Unduh hasil nilai paralel jenjang ke Excel"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Ekspor Excel</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handlePrintParalel}
+                  disabled={paralelMode === 'mapel' ? paralelPerMapelData.rows.length === 0 : paralelLegerData.rows.length === 0}
+                  className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold rounded-xl text-xs flex items-center gap-1.5 shadow-2xs transition active:scale-95 cursor-pointer"
+                  title="Cetak hasil paralel nilai jenjang terpilih"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Cetak Paralel Jenjang {paralelJenjangStr}</span>
                 </button>
               </>
             )}
@@ -572,54 +1147,146 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
         </div>
 
         {/* Global Summary Metric Cards */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-6 pt-5 border-t border-slate-100">
-          <div className="p-3.5 bg-slate-50 border border-slate-150 rounded-xl">
-            <span className="text-[10px] uppercase font-bold text-slate-400 font-mono tracking-wider flex items-center gap-1">
-              <Users className="w-3.5 h-3.5 text-slate-400" /> Total Siswa Kelas
-            </span>
-            <div className="text-xl font-black text-slate-800 mt-1">
-              {classStats.totalSiswa} <span className="text-xs text-slate-400 font-normal">Siswa</span>
+        {activeTabSubView === 'paralel' ? (
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-6 pt-5 border-t border-slate-100">
+            <div className="p-3.5 bg-slate-50 border border-slate-150 rounded-xl">
+              <span className="text-[10px] uppercase font-bold text-slate-400 font-mono tracking-wider flex items-center gap-1">
+                <Users className="w-3.5 h-3.5 text-slate-400" /> Siswa Jenjang {paralelJenjangStr}
+              </span>
+              <div className="text-xl font-black text-slate-800 mt-1">
+                {paralelStudents.length} <span className="text-xs text-slate-400 font-normal">Siswa</span>
+              </div>
+              <p className="text-[10px] text-slate-500 mt-0.5">{paralelClasses.length} kelas paralel</p>
             </div>
-            <p className="text-[10px] text-slate-500 mt-0.5">{classStats.totalGraded} siswa telah dinilai</p>
-          </div>
 
-          <div className="p-3.5 bg-amber-50/60 border border-amber-100 rounded-xl">
-            <span className="text-[10px] uppercase font-bold text-amber-800 font-mono tracking-wider flex items-center gap-1">
-              <Sparkles className="w-3.5 h-3.5 text-amber-600" /> Rerata Nilai Asli
-            </span>
-            <div className="text-xl font-black text-amber-950 mt-1">
-              {classStats.avgOverallAsli > 0 ? classStats.avgOverallAsli : '-'}
-            </div>
-            <p className="text-[10px] text-amber-700/80 mt-0.5">Skor murni sebelum konversi</p>
-          </div>
+            {paralelMode === 'mapel' ? (
+              <>
+                <div className="p-3.5 bg-amber-50/60 border border-amber-100 rounded-xl">
+                  <span className="text-[10px] uppercase font-bold text-amber-800 font-mono tracking-wider flex items-center gap-1">
+                    <Sparkles className="w-3.5 h-3.5 text-amber-600" /> Rerata Asli Jenjang
+                  </span>
+                  <div className="text-xl font-black text-amber-950 mt-1">
+                    {paralelPerMapelData.overallStats.avgAsli > 0 ? paralelPerMapelData.overallStats.avgAsli : '-'}
+                  </div>
+                  <p className="text-[10px] text-amber-700/80 mt-0.5">{activeMapel?.nama || 'Mapel terpilih'}</p>
+                </div>
 
-          <div className="p-3.5 bg-emerald-50/70 border border-emerald-100 rounded-xl">
-            <span className="text-[10px] uppercase font-bold text-emerald-800 font-mono tracking-wider flex items-center gap-1">
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> Rerata Nilai Rapor
-            </span>
-            <div className="text-xl font-black text-emerald-950 mt-1">
-              {classStats.avgNilaiAkhir > 0 ? classStats.avgNilaiAkhir : '-'}
-            </div>
-            <p className="text-[10px] text-emerald-700/80 mt-0.5">
-              {classStats.katrolDiff > 0 ? `+${classStats.katrolDiff} poin katrol/skala` : 'Sesuai nilai murni'}
-            </p>
-          </div>
+                <div className="p-3.5 bg-emerald-50/70 border border-emerald-100 rounded-xl">
+                  <span className="text-[10px] uppercase font-bold text-emerald-800 font-mono tracking-wider flex items-center gap-1">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> Rerata Rapor Jenjang
+                  </span>
+                  <div className="text-xl font-black text-emerald-950 mt-1">
+                    {paralelPerMapelData.overallStats.avgAkhir > 0 ? paralelPerMapelData.overallStats.avgAkhir : '-'}
+                  </div>
+                  <p className="text-[10px] text-emerald-700/80 mt-0.5">
+                    Min {paralelPerMapelData.overallStats.minAkhir || '-'} • Max {paralelPerMapelData.overallStats.maxAkhir || '-'}
+                  </p>
+                </div>
 
-          <div className="p-3.5 bg-blue-50/60 border border-blue-100 rounded-xl">
-            <span className="text-[10px] uppercase font-bold text-blue-800 font-mono tracking-wider flex items-center gap-1">
-              <ShieldCheck className="w-3.5 h-3.5 text-blue-600" /> Progres Pengisian
-            </span>
-            <div className="text-xl font-black text-blue-950 mt-1">
-              {classStats.progressPct}%
+                <div className="p-3.5 bg-indigo-50/60 border border-indigo-100 rounded-xl">
+                  <span className="text-[10px] uppercase font-bold text-indigo-800 font-mono tracking-wider flex items-center gap-1">
+                    <ShieldCheck className="w-3.5 h-3.5 text-indigo-600" /> Progres Jenjang {paralelJenjangStr}
+                  </span>
+                  <div className="text-xl font-black text-indigo-950 mt-1">
+                    {paralelPerMapelData.overallStats.totalSiswa > 0
+                      ? Math.round((paralelPerMapelData.overallStats.gradedCount / paralelPerMapelData.overallStats.totalSiswa) * 100)
+                      : 0}%
+                  </div>
+                  <p className="text-[10px] text-indigo-700/80 mt-0.5">
+                    {paralelPerMapelData.overallStats.gradedCount} / {paralelPerMapelData.overallStats.totalSiswa} siswa dinilai
+                  </p>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="p-3.5 bg-indigo-50/60 border border-indigo-100 rounded-xl">
+                  <span className="text-[10px] uppercase font-bold text-indigo-800 font-mono tracking-wider flex items-center gap-1">
+                    <BookOpen className="w-3.5 h-3.5 text-indigo-600" /> Cakupan Mapel
+                  </span>
+                  <div className="text-xl font-black text-indigo-950 mt-1">
+                    {paralelSubjects.length} <span className="text-xs font-normal text-indigo-600">Mapel</span>
+                  </div>
+                  <p className="text-[10px] text-indigo-700/80 mt-0.5">
+                    {paralelExcludePaiTahfidz ? 'Mode Peringkat (Tanpa PAI & Tahfidz)' : 'Semua Mapel + Tahfidz'}
+                  </p>
+                </div>
+
+                <div className="p-3.5 bg-emerald-50/70 border border-emerald-100 rounded-xl">
+                  <span className="text-[10px] uppercase font-bold text-emerald-800 font-mono tracking-wider flex items-center gap-1">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> Rerata Jenjang {paralelJenjangStr}
+                  </span>
+                  <div className="text-xl font-black text-emerald-950 mt-1">
+                    {paralelLegerData.overallAverage > 0 ? paralelLegerData.overallAverage : '-'}
+                  </div>
+                  <p className="text-[10px] text-emerald-700/80 mt-0.5">Rata-rata nilai seluruh siswa</p>
+                </div>
+
+                <div className="p-3.5 bg-amber-50/60 border border-amber-100 rounded-xl">
+                  <span className="text-[10px] uppercase font-bold text-amber-800 font-mono tracking-wider flex items-center gap-1">
+                    <Award className="w-3.5 h-3.5 text-amber-600" /> Peringkat 1 Jenjang
+                  </span>
+                  <div className="text-sm font-black text-amber-950 mt-1 truncate">
+                    {paralelLegerData.rows.find(r => r.rank === 1)?.student.nama || '-'}
+                  </div>
+                  <p className="text-[10px] text-amber-700/80 mt-0.5">
+                    {paralelLegerData.rows.find(r => r.rank === 1)
+                      ? `Kelas ${paralelLegerData.rows.find(r => r.rank === 1)?.kelas.nama} • Total ${paralelLegerData.rows.find(r => r.rank === 1)?.totalScore}`
+                      : 'Belum ada nilai'}
+                  </p>
+                </div>
+              </>
+            )}
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-6 pt-5 border-t border-slate-100">
+            <div className="p-3.5 bg-slate-50 border border-slate-150 rounded-xl">
+              <span className="text-[10px] uppercase font-bold text-slate-400 font-mono tracking-wider flex items-center gap-1">
+                <Users className="w-3.5 h-3.5 text-slate-400" /> Total Siswa Kelas
+              </span>
+              <div className="text-xl font-black text-slate-800 mt-1">
+                {classStats.totalSiswa} <span className="text-xs text-slate-400 font-normal">Siswa</span>
+              </div>
+              <p className="text-[10px] text-slate-500 mt-0.5">{classStats.totalGraded} siswa telah dinilai</p>
             </div>
-            <div className="w-full bg-blue-100 h-1.5 rounded-full mt-1.5 overflow-hidden">
-              <div 
-                className="bg-blue-600 h-full rounded-full transition-all duration-300"
-                style={{ width: `${classStats.progressPct}%` }}
-              />
+
+            <div className="p-3.5 bg-amber-50/60 border border-amber-100 rounded-xl">
+              <span className="text-[10px] uppercase font-bold text-amber-800 font-mono tracking-wider flex items-center gap-1">
+                <Sparkles className="w-3.5 h-3.5 text-amber-600" /> Rerata Nilai Asli
+              </span>
+              <div className="text-xl font-black text-amber-950 mt-1">
+                {classStats.avgOverallAsli > 0 ? classStats.avgOverallAsli : '-'}
+              </div>
+              <p className="text-[10px] text-amber-700/80 mt-0.5">Skor murni sebelum konversi</p>
+            </div>
+
+            <div className="p-3.5 bg-emerald-50/70 border border-emerald-100 rounded-xl">
+              <span className="text-[10px] uppercase font-bold text-emerald-800 font-mono tracking-wider flex items-center gap-1">
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> Rerata Nilai Rapor
+              </span>
+              <div className="text-xl font-black text-emerald-950 mt-1">
+                {classStats.avgNilaiAkhir > 0 ? classStats.avgNilaiAkhir : '-'}
+              </div>
+              <p className="text-[10px] text-emerald-700/80 mt-0.5">
+                {classStats.katrolDiff > 0 ? `+${classStats.katrolDiff} poin katrol/skala` : 'Sesuai nilai murni'}
+              </p>
+            </div>
+
+            <div className="p-3.5 bg-blue-50/60 border border-blue-100 rounded-xl">
+              <span className="text-[10px] uppercase font-bold text-blue-800 font-mono tracking-wider flex items-center gap-1">
+                <ShieldCheck className="w-3.5 h-3.5 text-blue-600" /> Progres Pengisian
+              </span>
+              <div className="text-xl font-black text-blue-950 mt-1">
+                {classStats.progressPct}%
+              </div>
+              <div className="w-full bg-blue-100 h-1.5 rounded-full mt-1.5 overflow-hidden">
+                <div 
+                  className="bg-blue-600 h-full rounded-full transition-all duration-300"
+                  style={{ width: `${classStats.progressPct}%` }}
+                />
+              </div>
             </div>
           </div>
-        </div>
+        )}
       </div>
 
       {/* FILTER & SELECTION CONTROLS */}
@@ -627,25 +1294,47 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
         
         {/* Row 1: Tingkat & Search */}
         <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
-          <div className="flex items-center gap-1.5 flex-wrap">
-            <span className="text-xs font-bold text-slate-500 mr-1 flex items-center gap-1">
-              <Filter className="w-3.5 h-3.5" /> Tingkat:
-            </span>
-            {['ALL', '7', '8', '9'].map(lvl => (
-              <button
-                key={lvl}
-                type="button"
-                onClick={() => setSelectedTingkat(lvl)}
-                className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                  selectedTingkat === lvl
-                    ? 'bg-slate-900 text-white shadow-2xs'
-                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                }`}
-              >
-                {lvl === 'ALL' ? 'Semua Tingkat' : `Kelas ${lvl}`}
-              </button>
-            ))}
-          </div>
+          {activeTabSubView === 'paralel' ? (
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="text-xs font-bold text-slate-500 mr-1 flex items-center gap-1">
+                <GraduationCap className="w-3.5 h-3.5" /> Pilih Jenjang:
+              </span>
+              {availableJenjangList.map(lvl => (
+                <button
+                  key={lvl.num}
+                  type="button"
+                  onClick={() => setParalelJenjangNum(String(lvl.num))}
+                  className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                    paralelJenjangNum === String(lvl.num)
+                      ? 'bg-indigo-600 text-white shadow-2xs'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  Jenjang {lvl.str} (Kelas {lvl.num})
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="text-xs font-bold text-slate-500 mr-1 flex items-center gap-1">
+                <Filter className="w-3.5 h-3.5" /> Tingkat:
+              </span>
+              {['ALL', '7', '8', '9'].map(lvl => (
+                <button
+                  key={lvl}
+                  type="button"
+                  onClick={() => setSelectedTingkat(lvl)}
+                  className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                    selectedTingkat === lvl
+                      ? 'bg-slate-900 text-white shadow-2xs'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  {lvl === 'ALL' ? 'Semua Tingkat' : `Kelas ${lvl}`}
+                </button>
+              ))}
+            </div>
+          )}
 
           {/* Search bar */}
           <div className="relative w-full sm:w-64">
@@ -654,11 +1343,146 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
               type="text"
               value={searchTerm}
               onChange={e => setSearchTerm(e.target.value)}
-              placeholder="Cari nama atau NIS siswa..."
+              placeholder={activeTabSubView === 'paralel' ? 'Cari siswa, NIS, atau kelas...' : 'Cari nama atau NIS siswa...'}
               className="w-full pl-9 pr-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
             />
           </div>
         </div>
+
+        {/* Row 2 for Paralel View */}
+        {activeTabSubView === 'paralel' && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-3 border-t border-slate-100 items-end">
+            {/* Jenis Rekap Paralel */}
+            <div>
+              <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                Jenis Rekap Paralel
+              </label>
+              <div className="grid grid-cols-2 bg-slate-100 p-0.5 rounded-xl text-[11px] font-bold">
+                <button
+                  type="button"
+                  onClick={() => setParalelMode('mapel')}
+                  className={`py-1.5 rounded-lg transition-all cursor-pointer ${
+                    paralelMode === 'mapel' ? 'bg-white text-indigo-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Per Mapel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setParalelMode('semua_mapel')}
+                  className={`py-1.5 rounded-lg transition-all cursor-pointer ${
+                    paralelMode === 'semua_mapel' ? 'bg-white text-indigo-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Semua Mapel
+                </button>
+              </div>
+            </div>
+
+            {paralelMode === 'mapel' ? (
+              <>
+                {/* Pilih Mapel */}
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                    Mata Pelajaran
+                  </label>
+                  <select
+                    value={selectedMapelId}
+                    onChange={e => setSelectedMapelId(e.target.value)}
+                    className="w-full text-xs font-bold bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 cursor-pointer"
+                  >
+                    {currentMapels.map(m => (
+                      <option key={m.id} value={m.id}>
+                        {m.nama}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* Mode Kolom */}
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                    Tampilan Kolom Nilai
+                  </label>
+                  <div className="grid grid-cols-3 bg-slate-100 p-0.5 rounded-xl text-[11px] font-bold">
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('both')}
+                      className={`py-1.5 rounded-lg transition-all cursor-pointer ${
+                        viewMode === 'both' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Semua
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('asli')}
+                      className={`py-1.5 rounded-lg transition-all cursor-pointer ${
+                        viewMode === 'asli' ? 'bg-amber-100 text-amber-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Asli
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('konversi')}
+                      className={`py-1.5 rounded-lg transition-all cursor-pointer ${
+                        viewMode === 'konversi' ? 'bg-emerald-100 text-emerald-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Konversi
+                    </button>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                  Cakupan Mata Pelajaran
+                </label>
+                <div className="grid grid-cols-2 bg-slate-100 p-0.5 rounded-xl text-[11px] font-bold">
+                  <button
+                    type="button"
+                    onClick={() => setParalelExcludePaiTahfidz(false)}
+                    className={`py-1.5 rounded-lg transition-all cursor-pointer ${
+                      !paralelExcludePaiTahfidz ? 'bg-white text-emerald-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Semua Mapel + Tahfidz ({paralelSubjects.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setParalelExcludePaiTahfidz(true)}
+                    className={`py-1.5 rounded-lg transition-all cursor-pointer ${
+                      paralelExcludePaiTahfidz ? 'bg-white text-indigo-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Mode Peringkat (Tanpa PAI & Tahfidz)
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Urutan Paralel */}
+            <div>
+              <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                Urutan Daftar Siswa
+              </label>
+              <button
+                type="button"
+                onClick={() => setParalelSortByRank(prev => !prev)}
+                className={`w-full px-3 py-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border transition cursor-pointer ${
+                  paralelSortByRank
+                    ? 'bg-indigo-600 text-white border-indigo-700'
+                    : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
+                }`}
+              >
+                <ArrowUpDown className="w-3.5 h-3.5" />
+                <span>{paralelSortByRank ? 'Urut Peringkat Paralel' : 'Urut Per Kelas & Absen'}</span>
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Row 2: Kelas Dropdown, Mapel Dropdown, and View Mode */}
         {activeTabSubView === 'detail' && (
@@ -1189,7 +2013,280 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
         </div>
       )}
 
-      {/* HIDDEN PRINT PREVIEW BLOCK (EXCLUSIVELY DESCRIPTIVE & CAPTURED BY JS PRINT HANDLER) */}
+      {/* SUBVIEW: HASIL PARALEL BERDASARKAN JENJANG */}
+      {activeTabSubView === 'paralel' && (
+        <div className="space-y-5">
+          {/* Header Info & Ringkasan Antar Kelas Se-Jenjang */}
+          <div className="bg-white rounded-2xl border border-slate-100 shadow-sm p-5 space-y-4">
+            <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-3 border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
+                  <Award className="w-4 h-4 text-indigo-600" />
+                  <span>
+                    {paralelMode === 'mapel'
+                      ? `Hasil Nilai Paralel Jenjang ${paralelJenjangStr} — ${activeMapel?.nama || '-'}`
+                      : `Rekap & Peringkat Paralel Semua Mapel — Jenjang ${paralelJenjangStr}`}
+                  </span>
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Mencakup {paralelClasses.length} kelas paralel ({paralelClasses.map(k => k.nama).join(', ') || '-'}) • Total {paralelStudents.length} siswa • Periode {activePeriod?.tahunAjaran} ({activePeriod?.semester} / {formatTipeUjian(activePeriod?.tipeUjian)})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handlePrintParalel}
+                disabled={paralelMode === 'mapel' ? paralelPerMapelData.rows.length === 0 : paralelLegerData.rows.length === 0}
+                className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold rounded-xl inline-flex items-center gap-1.5 shadow-xs active:scale-95 transition cursor-pointer shrink-0"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>Cetak Hasil Paralel Jenjang {paralelJenjangStr}</span>
+              </button>
+            </div>
+
+            {/* Ringkasan Komparasi Kelas dalam Jenjang */}
+            {paralelMode === 'mapel' ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                {paralelPerMapelData.classSummaries.map(cs => (
+                  <div key={cs.kelas.id} className="p-3 rounded-xl border border-slate-200/80 bg-slate-50/70 space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-black text-slate-900">Kelas {cs.kelas.nama}</span>
+                      <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-white border border-slate-200 text-slate-700">
+                        {cs.gradedCount}/{cs.totalSiswa}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-slate-500 truncate">Guru: {cs.teacherName}</div>
+                    <div className="flex items-center justify-between pt-1 text-[11px] font-mono">
+                      <span className="text-amber-800">Asli: <strong>{cs.avgAsli || '-'}</strong></span>
+                      <span className="text-emerald-800">Rapor: <strong>{cs.avgAkhir || '-'}</strong></span>
+                      <span className="text-slate-500 text-[10px]">{cs.minAkhir || '-'}–{cs.maxAkhir || '-'}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                {paralelLegerData.classSummaries.map(cs => (
+                  <div key={cs.kelas.id} className="p-3 rounded-xl border border-slate-200/80 bg-slate-50/70 space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-black text-slate-900">Kelas {cs.kelas.nama}</span>
+                      <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800">
+                        Rerata: {cs.average || '-'}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-slate-600 truncate">
+                      Tertinggi: <strong>{cs.topStudentName}</strong> ({cs.topScore || '-'})
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Tabel Pratinjau Hasil Paralel */}
+          {paralelMode === 'mapel' ? (
+            <div className="bg-white rounded-2xl border border-slate-100 shadow-sm overflow-hidden">
+              <div className="overflow-x-auto max-h-[580px]">
+                <table className="w-full text-left border-collapse min-w-[900px]">
+                  <thead className="sticky top-0 z-10">
+                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 text-[10px] font-bold tracking-wider uppercase">
+                      <th className="py-3 px-3 text-center w-12 border-r border-slate-100">No</th>
+                      <th className="py-3 px-2 text-center w-14 border-r border-slate-100 bg-indigo-50/70 text-indigo-900">Rank</th>
+                      <th className="py-3 px-3 text-center w-24 border-r border-slate-100">Kelas</th>
+                      <th className="py-3 px-3 text-center w-24 border-r border-slate-100">NIS</th>
+                      <th className="py-3 px-4 min-w-[180px] border-r border-slate-100">Nama Siswa</th>
+                      {(viewMode === 'both' || viewMode === 'asli') && (
+                        <th className="py-3 px-2 text-center w-14 font-mono text-amber-900 bg-amber-50/60 border-r border-amber-100">TP1 Asli</th>
+                      )}
+                      {(viewMode === 'both' || viewMode === 'konversi') && (
+                        <th className="py-3 px-2 text-center w-14 font-mono text-emerald-900 bg-emerald-50/50 border-r border-emerald-100">TP1 Rapor</th>
+                      )}
+                      {(viewMode === 'both' || viewMode === 'asli') && (
+                        <th className="py-3 px-2 text-center w-14 font-mono text-amber-900 bg-amber-50/60 border-r border-amber-100">TP2 Asli</th>
+                      )}
+                      {(viewMode === 'both' || viewMode === 'konversi') && (
+                        <th className="py-3 px-2 text-center w-14 font-mono text-emerald-900 bg-emerald-50/50 border-r border-emerald-100">TP2 Rapor</th>
+                      )}
+                      {paralelPerMapelData.hasTp3 && (
+                        <>
+                          {(viewMode === 'both' || viewMode === 'asli') && (
+                            <th className="py-3 px-2 text-center w-14 font-mono text-amber-900 bg-amber-50/60 border-r border-amber-100">TP3 Asli</th>
+                          )}
+                          {(viewMode === 'both' || viewMode === 'konversi') && (
+                            <th className="py-3 px-2 text-center w-14 font-mono text-emerald-900 bg-emerald-50/50 border-r border-emerald-100">TP3 Rapor</th>
+                          )}
+                        </>
+                      )}
+                      {paralelPerMapelData.hasTp4 && (
+                        <>
+                          {(viewMode === 'both' || viewMode === 'asli') && (
+                            <th className="py-3 px-2 text-center w-14 font-mono text-amber-900 bg-amber-50/60 border-r border-amber-100">TP4 Asli</th>
+                          )}
+                          {(viewMode === 'both' || viewMode === 'konversi') && (
+                            <th className="py-3 px-2 text-center w-14 font-mono text-emerald-900 bg-emerald-50/50 border-r border-emerald-100">TP4 Rapor</th>
+                          )}
+                        </>
+                      )}
+                      {(viewMode === 'both' || viewMode === 'asli') && (
+                        <th className="py-3 px-2 text-center w-14 font-mono text-amber-900 bg-amber-50/60 border-r border-amber-100">Ujian Asli</th>
+                      )}
+                      {(viewMode === 'both' || viewMode === 'konversi') && (
+                        <th className="py-3 px-2 text-center w-14 font-mono text-emerald-900 bg-emerald-50/50 border-r border-emerald-100">Ujian Rapor</th>
+                      )}
+                      <th className="py-3 px-3 text-center w-16 font-bold text-slate-900 bg-slate-100">Nilai Akhir</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-xs text-slate-700">
+                    {paralelPerMapelData.rows.length === 0 ? (
+                      <tr>
+                        <td colSpan={16} className="py-12 text-center text-slate-400 italic">
+                          Tidak ada data siswa pada Jenjang {paralelJenjangStr}.
+                        </td>
+                      </tr>
+                    ) : (
+                      paralelPerMapelData.rows.map((row, idx) => (
+                        <tr key={row.student.id} className="hover:bg-slate-50/70 transition-colors">
+                          <td className="py-2.5 px-3 text-center font-mono text-slate-400 border-r border-slate-100">{idx + 1}</td>
+                          <td className="py-2.5 px-2 text-center font-mono font-bold border-r border-slate-100 bg-indigo-50/20 text-indigo-800">
+                            {row.rank > 0 ? `#${row.rank}` : '-'}
+                          </td>
+                          <td className="py-2.5 px-3 text-center font-bold text-slate-700 border-r border-slate-100">{row.kelas.nama}</td>
+                          <td className="py-2.5 px-3 text-center font-mono text-slate-500 border-r border-slate-100">{row.student.nis || '-'}</td>
+                          <td className="py-2.5 px-4 font-semibold text-slate-900 border-r border-slate-100">{row.student.nama}</td>
+                          {(viewMode === 'both' || viewMode === 'asli') && (
+                            <td className="py-2.5 px-2 text-center font-mono text-amber-900 bg-amber-50/15 border-r border-amber-50">{row.tp1Asli !== '' ? row.tp1Asli : '-'}</td>
+                          )}
+                          {(viewMode === 'both' || viewMode === 'konversi') && (
+                            <td className="py-2.5 px-2 text-center font-mono font-bold text-emerald-800 bg-emerald-50/15 border-r border-emerald-50">{row.tp1Konversi !== '' ? row.tp1Konversi : '-'}</td>
+                          )}
+                          {(viewMode === 'both' || viewMode === 'asli') && (
+                            <td className="py-2.5 px-2 text-center font-mono text-amber-900 bg-amber-50/15 border-r border-amber-50">{row.tp2Asli !== '' ? row.tp2Asli : '-'}</td>
+                          )}
+                          {(viewMode === 'both' || viewMode === 'konversi') && (
+                            <td className="py-2.5 px-2 text-center font-mono font-bold text-emerald-800 bg-emerald-50/15 border-r border-emerald-50">{row.tp2Konversi !== '' ? row.tp2Konversi : '-'}</td>
+                          )}
+                          {paralelPerMapelData.hasTp3 && (
+                            <>
+                              {(viewMode === 'both' || viewMode === 'asli') && (
+                                <td className="py-2.5 px-2 text-center font-mono text-amber-900 bg-amber-50/15 border-r border-amber-50">{row.tp3Asli !== '' ? row.tp3Asli : '-'}</td>
+                              )}
+                              {(viewMode === 'both' || viewMode === 'konversi') && (
+                                <td className="py-2.5 px-2 text-center font-mono font-bold text-emerald-800 bg-emerald-50/15 border-r border-emerald-50">{row.tp3Konversi !== '' ? row.tp3Konversi : '-'}</td>
+                              )}
+                            </>
+                          )}
+                          {paralelPerMapelData.hasTp4 && (
+                            <>
+                              {(viewMode === 'both' || viewMode === 'asli') && (
+                                <td className="py-2.5 px-2 text-center font-mono text-amber-900 bg-amber-50/15 border-r border-amber-50">{row.tp4Asli !== '' ? row.tp4Asli : '-'}</td>
+                              )}
+                              {(viewMode === 'both' || viewMode === 'konversi') && (
+                                <td className="py-2.5 px-2 text-center font-mono font-bold text-emerald-800 bg-emerald-50/15 border-r border-emerald-50">{row.tp4Konversi !== '' ? row.tp4Konversi : '-'}</td>
+                              )}
+                            </>
+                          )}
+                          {(viewMode === 'both' || viewMode === 'asli') && (
+                            <td className="py-2.5 px-2 text-center font-mono text-amber-900 bg-amber-50/15 border-r border-amber-50">{row.ujianAsli !== '' ? row.ujianAsli : '-'}</td>
+                          )}
+                          {(viewMode === 'both' || viewMode === 'konversi') && (
+                            <td className="py-2.5 px-2 text-center font-mono font-bold text-emerald-800 bg-emerald-50/15 border-r border-emerald-50">{row.ujianKonversi !== '' ? row.ujianKonversi : '-'}</td>
+                          )}
+                          <td className="py-2.5 px-3 text-center font-mono font-black bg-slate-50">
+                            {row.nilaiAkhir !== '' ? (
+                              <span className={`inline-block px-2 py-0.5 rounded ${row.nilaiAkhir >= 75 ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'}`}>
+                                {row.nilaiAkhir}
+                              </span>
+                            ) : '-'}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          ) : (
+            <div className="bg-white rounded-2xl border border-slate-100 shadow-sm overflow-hidden">
+              <div className="overflow-x-auto max-h-[580px]">
+                <table className="w-full text-left border-collapse">
+                  <thead className="sticky top-0 z-10 bg-slate-50 border-b border-slate-200 text-slate-600 text-[10px] font-bold uppercase">
+                    <tr>
+                      <th className="py-3 px-2.5 text-center border-r border-slate-200 w-10">No</th>
+                      <th className="py-3 px-2.5 text-center border-r border-slate-200 bg-indigo-50 text-indigo-900 w-14">Rank</th>
+                      <th className="py-3 px-2.5 text-center border-r border-slate-200 w-20">Kelas</th>
+                      <th className="py-3 px-2.5 text-center border-r border-slate-200 w-20">NIS</th>
+                      <th className="py-3 px-3 border-r border-slate-200 min-w-[180px]">Nama Siswa</th>
+                      {paralelSubjects.map(m => (
+                        <th key={m.id} className="py-2 px-2 text-center border-r border-slate-200 min-w-[60px] max-w-[88px]" title={m.nama}>
+                          <div className="truncate text-[9.5px]">{m.nama}</div>
+                        </th>
+                      ))}
+                      <th className="py-3 px-3 text-center border-r border-slate-200 bg-indigo-50/70 text-indigo-900 min-w-[65px]">Total</th>
+                      <th className="py-3 px-3 text-center bg-emerald-50/70 text-emerald-900 min-w-[70px]">Rerata</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-xs text-slate-700">
+                    {paralelLegerData.rows.length === 0 ? (
+                      <tr>
+                        <td colSpan={paralelSubjects.length + 7} className="py-12 text-center text-slate-400 italic">
+                          Tidak ada data siswa pada Jenjang {paralelJenjangStr}.
+                        </td>
+                      </tr>
+                    ) : (
+                      <>
+                        {paralelLegerData.rows.map((row, idx) => (
+                          <tr key={row.student.id} className="hover:bg-slate-50/70 transition-colors">
+                            <td className="py-2 px-2.5 text-center font-mono text-slate-400 border-r border-slate-100">{idx + 1}</td>
+                            <td className="py-2 px-2.5 text-center font-mono font-black border-r border-slate-100 bg-indigo-50/20 text-indigo-800">
+                              {row.rank > 0 ? `#${row.rank}` : '-'}
+                            </td>
+                            <td className="py-2 px-2.5 text-center font-bold text-slate-700 border-r border-slate-100">{row.kelas.nama}</td>
+                            <td className="py-2 px-2.5 text-center font-mono text-slate-500 border-r border-slate-100">{row.student.nis || '-'}</td>
+                            <td className="py-2 px-3 font-semibold text-slate-900 border-r border-slate-100">{row.student.nama}</td>
+                            {paralelSubjects.map(m => {
+                              const val = row.grades[m.id];
+                              return (
+                                <td key={m.id} className="py-2 px-2 text-center font-mono font-bold border-r border-slate-100">
+                                  {val !== undefined ? (
+                                    <span className={val < 75 ? 'text-rose-600' : 'text-slate-800'}>{val}</span>
+                                  ) : (
+                                    <span className="text-slate-300">-</span>
+                                  )}
+                                </td>
+                              );
+                            })}
+                            <td className="py-2 px-3 text-center font-mono font-bold text-indigo-950 bg-indigo-50/30 border-r border-slate-100">
+                              {row.totalScore}
+                            </td>
+                            <td className="py-2 px-3 text-center font-mono font-bold text-emerald-900 bg-emerald-50/30">
+                              {row.averageScore}
+                            </td>
+                          </tr>
+                        ))}
+                        <tr className="bg-slate-100 font-extrabold text-[11px] border-t-2 border-slate-300">
+                          <td colSpan={5} className="py-2.5 px-4 text-right uppercase tracking-wider text-[10px] text-slate-600 border-r border-slate-200">
+                            Rerata Jenjang {paralelJenjangStr}:
+                          </td>
+                          {paralelSubjects.map(m => (
+                            <td key={m.id} className="py-2.5 px-2 text-center font-mono border-r border-slate-200">
+                              {paralelLegerData.subjectAverages[m.id] || '-'}
+                            </td>
+                          ))}
+                          <td className="py-2.5 px-3 text-center bg-slate-200/70 border-r border-slate-200">-</td>
+                          <td className="py-2.5 px-3 text-center font-black text-emerald-900 bg-emerald-100/70">
+                            {paralelLegerData.overallAverage || '-'}
+                          </td>
+                        </tr>
+                      </>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* HIDDEN PRINT PREVIEW BLOCK: SINGLE CLASS */}
       <div className="hidden">
         <div id="admin-print-nilai-area">
           <div style={{ textAlign: 'center', marginBottom: '15px' }}>
@@ -1267,6 +2364,205 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
               </tr>
             </tbody>
           </table>
+        </div>
+
+        {/* HIDDEN PRINT PREVIEW BLOCK: PARALEL PER JENJANG */}
+        <div id="admin-print-paralel-area">
+          <div style={{ textAlign: 'center', marginBottom: '12px' }}>
+            <h2 style={{ margin: '0 0 3px 0', fontSize: '14px', fontWeight: 'bold', textTransform: 'uppercase' }}>
+              {paralelMode === 'mapel'
+                ? `REKAPITULASI HASIL PARALEL NILAI JENJANG ${paralelJenjangStr}`
+                : `REKAPITULASI LEGER & PERINGKAT PARALEL JENJANG ${paralelJenjangStr}`}
+            </h2>
+            <h3 style={{ margin: '0 0 8px 0', fontSize: '12px', fontWeight: 'bold', textTransform: 'uppercase' }}>
+              SMP AL IRSYAD SURAKARTA
+            </h3>
+
+            <table className="table-no-border" style={{ width: '100%', margin: '6px 0 10px 0', fontSize: '10px', textAlign: 'left' }}>
+              <tbody>
+                <tr>
+                  <td style={{ width: '16%', fontWeight: 'bold', padding: '1.5px 0' }}>Jenjang / Kelas Paralel</td>
+                  <td style={{ width: '2%', padding: '1.5px 0' }}>:</td>
+                  <td style={{ width: '36%', padding: '1.5px 0' }}>Jenjang {paralelJenjangStr} ({paralelClasses.map(k => k.nama).join(', ') || '-'})</td>
+                  <td style={{ width: '16%', fontWeight: 'bold', padding: '1.5px 0' }}>Tahun Pelajaran</td>
+                  <td style={{ width: '2%', padding: '1.5px 0' }}>:</td>
+                  <td style={{ padding: '1.5px 0' }}>{activePeriod?.tahunAjaran || '-'} ({activePeriod?.semester || '-'})</td>
+                </tr>
+                <tr>
+                  <td style={{ fontWeight: 'bold', padding: '1.5px 0' }}>
+                    {paralelMode === 'mapel' ? 'Mata Pelajaran' : 'Cakupan Mapel'}
+                  </td>
+                  <td style={{ padding: '1.5px 0' }}>:</td>
+                  <td style={{ padding: '1.5px 0' }}>
+                    {paralelMode === 'mapel'
+                      ? (activeMapel?.nama || '-')
+                      : (paralelExcludePaiTahfidz ? `Peringkat Paralel (${paralelSubjects.length} Mapel, Tanpa PAI & Tahfidz)` : `Semua Mapel + Tahfidz (${paralelSubjects.length} Mapel)`)}
+                  </td>
+                  <td style={{ fontWeight: 'bold', padding: '1.5px 0' }}>Jenis Penilaian</td>
+                  <td style={{ padding: '1.5px 0' }}>:</td>
+                  <td style={{ padding: '1.5px 0' }}>{formatTipeUjian(activePeriod?.tipeUjian) || '-'} • Total {paralelStudents.length} Siswa</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          {paralelMode === 'mapel' ? (
+            <>
+              {/* Tabel Ringkasan Komparasi Kelas Paralel */}
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8.5px', marginBottom: '10px' }}>
+                <thead>
+                  <tr style={{ backgroundColor: '#f1f5f9' }}>
+                    <th style={{ width: '12%' }}>Kelas</th>
+                    <th style={{ width: '28%', textAlign: 'left' }}>Guru Pengampu</th>
+                    <th style={{ width: '10%' }}>Jumlah Siswa</th>
+                    <th style={{ width: '10%' }}>Sudah Dinilai</th>
+                    <th style={{ width: '10%' }}>Rerata Asli</th>
+                    <th style={{ width: '10%' }}>Rerata Rapor</th>
+                    <th style={{ width: '10%' }}>Nilai Min</th>
+                    <th style={{ width: '10%' }}>Nilai Max</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {paralelPerMapelData.classSummaries.map(cs => (
+                    <tr key={cs.kelas.id}>
+                      <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{cs.kelas.nama}</td>
+                      <td>{cs.teacherName}</td>
+                      <td style={{ textAlign: 'center' }}>{cs.totalSiswa}</td>
+                      <td style={{ textAlign: 'center' }}>{cs.gradedCount}</td>
+                      <td style={{ textAlign: 'center' }}>{cs.avgAsli || '-'}</td>
+                      <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{cs.avgAkhir || '-'}</td>
+                      <td style={{ textAlign: 'center' }}>{cs.minAkhir || '-'}</td>
+                      <td style={{ textAlign: 'center' }}>{cs.maxAkhir || '-'}</td>
+                    </tr>
+                  ))}
+                  <tr style={{ backgroundColor: '#f8fafc', fontWeight: 'bold' }}>
+                    <td colSpan={2} style={{ textAlign: 'right' }}>Ringkasan Paralel Jenjang {paralelJenjangStr}:</td>
+                    <td style={{ textAlign: 'center' }}>{paralelPerMapelData.overallStats.totalSiswa}</td>
+                    <td style={{ textAlign: 'center' }}>{paralelPerMapelData.overallStats.gradedCount}</td>
+                    <td style={{ textAlign: 'center' }}>{paralelPerMapelData.overallStats.avgAsli || '-'}</td>
+                    <td style={{ textAlign: 'center' }}>{paralelPerMapelData.overallStats.avgAkhir || '-'}</td>
+                    <td style={{ textAlign: 'center' }}>{paralelPerMapelData.overallStats.minAkhir || '-'}</td>
+                    <td style={{ textAlign: 'center' }}>{paralelPerMapelData.overallStats.maxAkhir || '-'}</td>
+                  </tr>
+                </tbody>
+              </table>
+
+              {/* Tabel Detail Seluruh Siswa Se-Jenjang */}
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8.5px' }}>
+                <thead>
+                  <tr style={{ backgroundColor: '#f1f5f9' }}>
+                    <th style={{ width: '4%' }}>No</th>
+                    <th style={{ width: '5%' }}>Rank</th>
+                    <th style={{ width: '8%' }}>Kelas</th>
+                    <th style={{ width: '9%' }}>NIS</th>
+                    <th style={{ textAlign: 'left' }}>Nama Siswa</th>
+                    {(viewMode === 'both' || viewMode === 'asli') && <th style={{ width: '6%' }}>TP1 Asli</th>}
+                    {(viewMode === 'both' || viewMode === 'konversi') && <th style={{ width: '6%' }}>TP1 Rpr</th>}
+                    {(viewMode === 'both' || viewMode === 'asli') && <th style={{ width: '6%' }}>TP2 Asli</th>}
+                    {(viewMode === 'both' || viewMode === 'konversi') && <th style={{ width: '6%' }}>TP2 Rpr</th>}
+                    {paralelPerMapelData.hasTp3 && (
+                      <>
+                        {(viewMode === 'both' || viewMode === 'asli') && <th style={{ width: '6%' }}>TP3 Asli</th>}
+                        {(viewMode === 'both' || viewMode === 'konversi') && <th style={{ width: '6%' }}>TP3 Rpr</th>}
+                      </>
+                    )}
+                    {paralelPerMapelData.hasTp4 && (
+                      <>
+                        {(viewMode === 'both' || viewMode === 'asli') && <th style={{ width: '6%' }}>TP4 Asli</th>}
+                        {(viewMode === 'both' || viewMode === 'konversi') && <th style={{ width: '6%' }}>TP4 Rpr</th>}
+                      </>
+                    )}
+                    {(viewMode === 'both' || viewMode === 'asli') && <th style={{ width: '6%' }}>Ujian Asli</th>}
+                    {(viewMode === 'both' || viewMode === 'konversi') && <th style={{ width: '6%' }}>Ujian Rpr</th>}
+                    <th style={{ width: '7%' }}>Nilai Akhir</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {paralelPerMapelData.rows.map((row, idx) => (
+                    <tr key={row.student.id}>
+                      <td style={{ textAlign: 'center' }}>{idx + 1}</td>
+                      <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{row.rank > 0 ? row.rank : '-'}</td>
+                      <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{row.kelas.nama}</td>
+                      <td style={{ textAlign: 'center' }}>{row.student.nis || '-'}</td>
+                      <td style={{ fontWeight: 'bold' }}>{row.student.nama}</td>
+                      {(viewMode === 'both' || viewMode === 'asli') && <td style={{ textAlign: 'center' }}>{row.tp1Asli !== '' ? row.tp1Asli : '-'}</td>}
+                      {(viewMode === 'both' || viewMode === 'konversi') && <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{row.tp1Konversi !== '' ? row.tp1Konversi : '-'}</td>}
+                      {(viewMode === 'both' || viewMode === 'asli') && <td style={{ textAlign: 'center' }}>{row.tp2Asli !== '' ? row.tp2Asli : '-'}</td>}
+                      {(viewMode === 'both' || viewMode === 'konversi') && <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{row.tp2Konversi !== '' ? row.tp2Konversi : '-'}</td>}
+                      {paralelPerMapelData.hasTp3 && (
+                        <>
+                          {(viewMode === 'both' || viewMode === 'asli') && <td style={{ textAlign: 'center' }}>{row.tp3Asli !== '' ? row.tp3Asli : '-'}</td>}
+                          {(viewMode === 'both' || viewMode === 'konversi') && <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{row.tp3Konversi !== '' ? row.tp3Konversi : '-'}</td>}
+                        </>
+                      )}
+                      {paralelPerMapelData.hasTp4 && (
+                        <>
+                          {(viewMode === 'both' || viewMode === 'asli') && <td style={{ textAlign: 'center' }}>{row.tp4Asli !== '' ? row.tp4Asli : '-'}</td>}
+                          {(viewMode === 'both' || viewMode === 'konversi') && <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{row.tp4Konversi !== '' ? row.tp4Konversi : '-'}</td>}
+                        </>
+                      )}
+                      {(viewMode === 'both' || viewMode === 'asli') && <td style={{ textAlign: 'center' }}>{row.ujianAsli !== '' ? row.ujianAsli : '-'}</td>}
+                      {(viewMode === 'both' || viewMode === 'konversi') && <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{row.ujianKonversi !== '' ? row.ujianKonversi : '-'}</td>}
+                      <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{row.nilaiAkhir !== '' ? row.nilaiAkhir : '-'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </>
+          ) : (
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8px' }}>
+              <thead>
+                <tr style={{ backgroundColor: '#f1f5f9' }}>
+                  <th style={{ width: '3%' }}>No</th>
+                  <th style={{ width: '4%' }}>Rank</th>
+                  <th style={{ width: '6%' }}>Kelas</th>
+                  <th style={{ width: '7%' }}>NIS</th>
+                  <th style={{ width: '16%', textAlign: 'left' }}>Nama Siswa</th>
+                  {paralelSubjects.map(m => (
+                    <th key={m.id} style={{ fontSize: '7.5px' }}>{m.nama}</th>
+                  ))}
+                  <th style={{ width: '5%' }}>Total</th>
+                  <th style={{ width: '5%' }}>Rerata</th>
+                </tr>
+              </thead>
+              <tbody>
+                {paralelLegerData.rows.map((row, idx) => (
+                  <tr key={row.student.id}>
+                    <td style={{ textAlign: 'center' }}>{idx + 1}</td>
+                    <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{row.rank > 0 ? row.rank : '-'}</td>
+                    <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{row.kelas.nama}</td>
+                    <td style={{ textAlign: 'center' }}>{row.student.nis || '-'}</td>
+                    <td style={{ fontWeight: 'bold' }}>{row.student.nama}</td>
+                    {paralelSubjects.map(m => (
+                      <td key={m.id} style={{ textAlign: 'center' }}>
+                        {row.grades[m.id] !== undefined ? row.grades[m.id] : '-'}
+                      </td>
+                    ))}
+                    <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{row.totalScore}</td>
+                    <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{row.averageScore}</td>
+                  </tr>
+                ))}
+                <tr style={{ backgroundColor: '#f8fafc', fontWeight: 'bold' }}>
+                  <td colSpan={5} style={{ textAlign: 'right' }}>Rerata Jenjang {paralelJenjangStr}:</td>
+                  {paralelSubjects.map(m => (
+                    <td key={m.id} style={{ textAlign: 'center' }}>{paralelLegerData.subjectAverages[m.id] || '-'}</td>
+                  ))}
+                  <td style={{ textAlign: 'center' }}>-</td>
+                  <td style={{ textAlign: 'center' }}>{paralelLegerData.overallAverage || '-'}</td>
+                </tr>
+              </tbody>
+            </table>
+          )}
+
+          {/* Footer Tanggal & Penandatangan */}
+          <div className="print-no-break" style={{ marginTop: '16px', display: 'flex', justifyContent: 'flex-end', fontSize: '10px', paddingRight: '24px' }}>
+            <div style={{ textAlign: 'center', width: '210px' }}>
+              <div>Surakarta, {new Date().toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })}</div>
+              <div style={{ fontWeight: 'bold', marginTop: '2px' }}>Waka Kurikulum / Administrator</div>
+              <div style={{ height: '42px' }} />
+              <div style={{ fontWeight: 'bold', textDecoration: 'underline' }}>SMP Al Irsyad Surakarta</div>
+            </div>
+          </div>
         </div>
       </div>
 

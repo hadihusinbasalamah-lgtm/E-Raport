@@ -61,7 +61,9 @@ export function setActiveDbProvider(_provider: string): void {
  */
 export function isSupabaseConfigured(): boolean {
   const { url, anonKey } = getSupabaseConfig();
-  return Boolean(url && anonKey && url.startsWith('http'));
+  if (!url || !anonKey || !url.startsWith('http')) return false;
+  if (url.includes('your-project-id') || anonKey === 'your-anon-public-key') return false;
+  return true;
 }
 
 let cachedClient: SupabaseClient | null = null;
@@ -382,81 +384,148 @@ export function recordLocalDatabaseWrite(): void {
 // FETCH ALL DATA FROM SUPABASE
 // ========================================================================
 
+let activeFetchPromise: Promise<SchemaDatabase | null> | null = null;
+
 /**
- * Mengambil seluruh database dari Supabase dengan proteksi batas waktu (timeout).
- * Menjamin pengurutan terstruktur pada sisi client:
- * - Kelas diurutkan secara hierarkis (VII A ... IX C)
- * - Siswa diurutkan berdasarkan No. Absen & Nama
- * - Mapel diurutkan berdasarkan urutan & kategori
+ * Mengambil seluruh database dari Supabase dengan proteksi batas waktu (timeout),
+ * deduplikasi permintaan paralel, paginasi otomatis (>1000 baris), serta retry 1x
+ * untuk mengantisipasi cold-start server.
  */
-export async function fetchEntireDatabaseFromSupabase(timeoutMs = 12000): Promise<SchemaDatabase | null> {
+export async function fetchEntireDatabaseFromSupabase(timeoutMs = 30000): Promise<SchemaDatabase | null> {
+  if (activeFetchPromise) {
+    return activeFetchPromise;
+  }
+
   const client = getSupabaseClient();
-  if (!client) return null;
+  if (!client || !isSupabaseConfigured()) return null;
 
-  const fetchPromise = async (): Promise<SchemaDatabase | null> => {
-    const [
-      configRes,
-      kelasRes,
-      mapelRes,
-      siswaRes,
-      guruRes,
-      periodRes,
-      tpRes,
-      nilaiRes,
-      absensiRes
-    ] = await Promise.all([
-      client.from('config').select('*').limit(1).maybeSingle(),
-      client.from('kelas').select('*'),
-      client.from('mapel').select('*').order('urutan', { ascending: true }),
-      client.from('siswa').select('*').order('no_absen', { ascending: true }),
-      client.from('guru').select('*'),
-      client.from('period_list').select('*'),
-      client.from('tujuan_pembelajaran').select('*'),
-      client.from('nilai_siswa').select('*'),
-      client.from('absensi_dan_catatan').select('*')
-    ]);
+  const fetchAllRows = async (
+    table: string,
+    signal: AbortSignal,
+    orderCol?: string
+  ): Promise<{ data: any[]; error: any }> => {
+    const PAGE_SIZE = 1000;
+    const allRows: any[] = [];
+    let from = 0;
 
-    // Check if table missing error (e.g. 42P01 - schema not run yet)
-    if (configRes.error?.code === '42P01' || kelasRes.error?.code === '42P01') {
-      console.warn('Supabase tables have not been created yet. Please execute supabase_schema.sql');
-      return null;
+    while (true) {
+      let query = client.from(table).select('*').range(from, from + PAGE_SIZE - 1);
+      if (orderCol) {
+        query = query.order(orderCol, { ascending: true });
+      }
+      const res = await query.abortSignal(signal);
+      if (res.error) {
+        return { data: allRows, error: res.error };
+      }
+      const batch = res.data || [];
+      allRows.push(...batch);
+      if (batch.length < PAGE_SIZE) {
+        break;
+      }
+      from += PAGE_SIZE;
     }
 
-    const configData = configRes.data || {};
-
-    // Sort students consistently client-side by no_absen then nama
-    const mappedSiswa = (siswaRes.data || []).map(mapSiswaFromSupabase).sort((a, b) => {
-      const noA = a.noAbsen !== undefined && a.noAbsen !== null ? a.noAbsen : 999999;
-      const noB = b.noAbsen !== undefined && b.noAbsen !== null ? b.noAbsen : 999999;
-      if (noA !== noB) return noA - noB;
-      return a.nama.localeCompare(b.nama);
-    });
-
-    return {
-      adminUsername: configData.admin_username || 'admin',
-      adminPasswordKey: configData.admin_password_key || 'alirsyadsolo',
-      activePeriodId: configData.active_period_id || 'p1',
-      kelas: sortKelasList((kelasRes.data || []).map(mapKelasFromSupabase)),
-      mapel: (mapelRes.data || []).map(mapMapelFromSupabase),
-      siswa: mappedSiswa,
-      guru: (guruRes.data || []).map(mapGuruFromSupabase),
-      periodList: (periodRes.data || []).map(mapPeriodFromSupabase),
-      tujuanPembelajaran: (tpRes.data || []).map(mapTPFromSupabase),
-      nilaiSiswa: (nilaiRes.data || []).map(mapNilaiFromSupabase),
-      absensiDanCatatan: (absensiRes.data || []).map(mapAbsensiFromSupabase)
-    };
+    return { data: allRows, error: null };
   };
 
-  const timeoutPromise = new Promise<null>((_, reject) => {
-    setTimeout(() => reject(new Error('Batas waktu koneksi Supabase terlampaui (timeout)')), timeoutMs);
+  const executeSingleAttempt = async (attemptTimeoutMs: number): Promise<SchemaDatabase | null> => {
+    const controller = new AbortController();
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timeoutId = setTimeout(() => {
+        controller.abort();
+        reject(new Error('Batas waktu koneksi Supabase terlampaui (timeout)'));
+      }, attemptTimeoutMs);
+    });
+
+    const fetchPromise = async (): Promise<SchemaDatabase | null> => {
+      // Tahap 1: Tabel ringan & metadata
+      const [configRes, kelasRes, mapelRes, guruRes] = await Promise.all([
+        client.from('config').select('*').limit(1).abortSignal(controller.signal).maybeSingle(),
+        client.from('kelas').select('*').abortSignal(controller.signal),
+        client.from('mapel').select('*').order('urutan', { ascending: true }).abortSignal(controller.signal),
+        client.from('guru').select('*').abortSignal(controller.signal),
+      ]);
+
+      if (configRes.error?.code === '42P01' || kelasRes.error?.code === '42P01') {
+        console.warn('Supabase tables have not been created yet. Please execute supabase_schema.sql');
+        return null;
+      }
+
+      if (configRes.error) throw new Error(configRes.error.message);
+      if (kelasRes.error) throw new Error(kelasRes.error.message);
+      if (mapelRes.error) throw new Error(mapelRes.error.message);
+      if (guruRes.error) throw new Error(guruRes.error.message);
+
+      // Tahap 2: Tabel berukuran sedang hingga besar (dengan paginasi aman >1000 baris)
+      const [periodRes, tpRes, siswaRes, nilaiRes, absensiRes] = await Promise.all([
+        fetchAllRows('period_list', controller.signal),
+        fetchAllRows('tujuan_pembelajaran', controller.signal),
+        fetchAllRows('siswa', controller.signal, 'no_absen'),
+        fetchAllRows('nilai_siswa', controller.signal),
+        fetchAllRows('absensi_dan_catatan', controller.signal),
+      ]);
+
+      if (periodRes.error) throw new Error(periodRes.error.message);
+      if (tpRes.error) throw new Error(tpRes.error.message);
+      if (siswaRes.error) throw new Error(siswaRes.error.message);
+      if (nilaiRes.error) throw new Error(nilaiRes.error.message);
+      if (absensiRes.error) throw new Error(absensiRes.error.message);
+
+      const configData = configRes.data || {};
+
+      // Sort students consistently client-side by no_absen then nama
+      const mappedSiswa = siswaRes.data.map(mapSiswaFromSupabase).sort((a, b) => {
+        const noA = a.noAbsen !== undefined && a.noAbsen !== null ? a.noAbsen : 999999;
+        const noB = b.noAbsen !== undefined && b.noAbsen !== null ? b.noAbsen : 999999;
+        if (noA !== noB) return noA - noB;
+        return a.nama.localeCompare(b.nama);
+      });
+
+      return {
+        adminUsername: configData.admin_username || 'admin',
+        adminPasswordKey: configData.admin_password_key || 'alirsyadsolo',
+        activePeriodId: configData.active_period_id || 'p1',
+        kelas: sortKelasList((kelasRes.data || []).map(mapKelasFromSupabase)),
+        mapel: (mapelRes.data || []).map(mapMapelFromSupabase),
+        siswa: mappedSiswa,
+        guru: (guruRes.data || []).map(mapGuruFromSupabase),
+        periodList: periodRes.data.map(mapPeriodFromSupabase),
+        tujuanPembelajaran: tpRes.data.map(mapTPFromSupabase),
+        nilaiSiswa: nilaiRes.data.map(mapNilaiFromSupabase),
+        absensiDanCatatan: absensiRes.data.map(mapAbsensiFromSupabase)
+      };
+    };
+
+    try {
+      return await Promise.race([fetchPromise(), timeoutPromise]);
+    } finally {
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
+    }
+  };
+
+  activeFetchPromise = (async () => {
+    const maxAttempts = 2;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        return await executeSingleAttempt(timeoutMs);
+      } catch (err: any) {
+        const isLastAttempt = attempt === maxAttempts;
+        if (isLastAttempt) {
+          console.warn('Supabase fetch fallback ke data lokal:', err?.message || err);
+          return null;
+        }
+        // Beri jeda singkat sebelum retry (membantu saat proyek Supabase baru bangun dari idle)
+        await new Promise(resolve => setTimeout(resolve, 1000));
+      }
+    }
+    return null;
+  })().finally(() => {
+    activeFetchPromise = null;
   });
 
-  try {
-    return await Promise.race([fetchPromise(), timeoutPromise]);
-  } catch (err) {
-    console.error('Error fetching entire database from Supabase:', err);
-    return null;
-  }
+  return activeFetchPromise;
 }
 
 // ========================================================================

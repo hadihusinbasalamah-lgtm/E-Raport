@@ -8,38 +8,15 @@ import * as XLSX from 'xlsx';
 import { SchemaDatabase, TujuanPembelajaran, NilaiSiswa, Siswa, formatTipeUjian } from '../types';
 import { 
   Edit3, CheckCircle, Save, Award, RefreshCw, Zap, Printer, X, AlertTriangle, 
-  Copy, Users, FileSpreadsheet, Download, Upload, Check, FileText, ArrowRight, Info, Loader2, RotateCcw
+  Copy, Users, FileSpreadsheet, Download, Upload, Check, FileText, ArrowRight, Info, Loader2, RotateCcw,
+  Lock
 } from 'lucide-react';
 import { compareKelasNama, parseKelasInfo } from '../utils/kelasOrder';
-
-// Helper function for custom conditional mapping & interpolation
-const getInterpolatedValueForColumn = (
-  valAsli: number | '',
-  allAsliValues: (number | '')[]
-): number | '' => {
-  if (valAsli === '') return '';
-  if (valAsli >= 95) return valAsli;
-
-  // Nilai asli yang diinput (hanya angka valid > 0)
-  const valid = allAsliValues.filter((v): v is number => typeof v === 'number' && v > 0);
-  if (valid.length === 0) return valAsli;
-
-  // Apabila nilai asli yang diinput tidak ada yang dibawah 80 dalam satu kelas maka jangan dikonversi/dikatrol
-  const hasBelow80 = valid.some(v => v < 80);
-  if (!hasBelow80) {
-    return valAsli;
-  }
-
-  const minVal = Math.min(...valid);
-  const maxVal = Math.max(...valid);
-
-  if (maxVal === minVal) {
-    return valAsli;
-  }
-
-  const result = (((valAsli - minVal) * (95 - 80)) / (maxVal - minVal)) + 80;
-  return Math.round(result);
-};
+import {
+  getInterpolatedValueForColumn,
+  evaluateJenjangGrades,
+  LocalNilaiGradeInput
+} from '../utils/gradeConversion';
 
 interface GuruNilaiProps {
   db: SchemaDatabase;
@@ -141,23 +118,7 @@ export function GuruNilai({ db, guruId, onUpdate }: GuruNilaiProps) {
 
   // Local state representing the grades form grid
   // Keyed by studentId
-  interface LocalNilaiSiswa {
-    siswaId: string;
-    siswaNama: string;
-    tp1NilaiAsli: number | '';
-    tp1Nilai: number | '';
-    tp2NilaiAsli: number | '';
-    tp2Nilai: number | '';
-    tp3NilaiAsli?: number | '';
-    tp3Nilai?: number | '';
-    tp4NilaiAsli?: number | '';
-    tp4Nilai?: number | '';
-    nilaiUjianAsli: number | '';
-    nilaiUjian: number | '';
-    nilaiPsts?: number | '';
-    nilaiRaportManual?: number | '';
-    capaianKompetensi: string;
-  }
+  type LocalNilaiSiswa = LocalNilaiGradeInput;
 
   interface ParsedBulkRow {
     no?: number;
@@ -348,18 +309,22 @@ export function GuruNilai({ db, guruId, onUpdate }: GuruNilaiProps) {
       };
     });
 
-    const tp1AsliVals = localGrades.map(g => g.tp1NilaiAsli);
-    const tp2AsliVals = localGrades.map(g => g.tp2NilaiAsli);
-    const tp3AsliVals = localGrades.map(g => g.tp3NilaiAsli !== undefined ? g.tp3NilaiAsli : '');
-    const tp4AsliVals = localGrades.map(g => g.tp4NilaiAsli !== undefined ? g.tp4NilaiAsli : '');
-    const ujianAsliVals = localGrades.map(g => g.nilaiUjianAsli);
+    const jenjangEvalOnLoad = evaluateJenjangGrades({
+      db,
+      activePeriod,
+      activeMapelId: activeAssignment.mapelId,
+      activeKelasId: activeAssignment.kelasId,
+      activeKelasNama: activeAssignment.kelasNama,
+      activeGrades: localGrades,
+      activeTPs: tpRef || null
+    });
 
     const withInterpolated = localGrades.map(g => {
-      const tp1Nilai = getInterpolatedValueForColumn(g.tp1NilaiAsli, tp1AsliVals);
-      const tp2Nilai = getInterpolatedValueForColumn(g.tp2NilaiAsli, tp2AsliVals);
-      const tp3Nilai = g.tp3NilaiAsli !== undefined ? getInterpolatedValueForColumn(g.tp3NilaiAsli, tp3AsliVals) : undefined;
-      const tp4Nilai = g.tp4NilaiAsli !== undefined ? getInterpolatedValueForColumn(g.tp4NilaiAsli, tp4AsliVals) : undefined;
-      const nilaiUjian = getInterpolatedValueForColumn(g.nilaiUjianAsli, ujianAsliVals);
+      const tp1Nilai = getInterpolatedValueForColumn(g.tp1NilaiAsli, jenjangEvalOnLoad.columnPools.tp1);
+      const tp2Nilai = getInterpolatedValueForColumn(g.tp2NilaiAsli, jenjangEvalOnLoad.columnPools.tp2);
+      const tp3Nilai = g.tp3NilaiAsli !== undefined ? getInterpolatedValueForColumn(g.tp3NilaiAsli, jenjangEvalOnLoad.columnPools.tp3) : undefined;
+      const tp4Nilai = g.tp4NilaiAsli !== undefined ? getInterpolatedValueForColumn(g.tp4NilaiAsli, jenjangEvalOnLoad.columnPools.tp4) : undefined;
+      const nilaiUjian = getInterpolatedValueForColumn(g.nilaiUjianAsli, jenjangEvalOnLoad.columnPools.ujian);
 
       return {
         ...g,
@@ -381,7 +346,23 @@ export function GuruNilai({ db, guruId, onUpdate }: GuruNilaiProps) {
       if (savedDraftRaw) {
         const parsedDraft = JSON.parse(savedDraftRaw);
         if (Array.isArray(parsedDraft.grades) && parsedDraft.grades.length > 0) {
-          finalGradesToSet = parsedDraft.grades;
+          const draftJenjangEval = evaluateJenjangGrades({
+            db,
+            activePeriod,
+            activeMapelId: activeAssignment.mapelId,
+            activeKelasId: activeAssignment.kelasId,
+            activeKelasNama: activeAssignment.kelasNama,
+            activeGrades: parsedDraft.grades,
+            activeTPs: tpRef || null
+          });
+          finalGradesToSet = parsedDraft.grades.map((g: LocalNilaiSiswa) => ({
+            ...g,
+            tp1Nilai: getInterpolatedValueForColumn(g.tp1NilaiAsli, draftJenjangEval.columnPools.tp1),
+            tp2Nilai: getInterpolatedValueForColumn(g.tp2NilaiAsli, draftJenjangEval.columnPools.tp2),
+            tp3Nilai: g.tp3NilaiAsli !== undefined ? getInterpolatedValueForColumn(g.tp3NilaiAsli, draftJenjangEval.columnPools.tp3) : undefined,
+            tp4Nilai: g.tp4NilaiAsli !== undefined ? getInterpolatedValueForColumn(g.tp4NilaiAsli, draftJenjangEval.columnPools.tp4) : undefined,
+            nilaiUjian: getInterpolatedValueForColumn(g.nilaiUjianAsli, draftJenjangEval.columnPools.ujian)
+          }));
           draftRestored = true;
           isDirtyRef.current = true;
         }
@@ -441,23 +422,73 @@ export function GuruNilai({ db, guruId, onUpdate }: GuruNilaiProps) {
     setMessage("Draf lokal dibatalkan. Nilai dikembalikan sesuai database master.");
   };
 
-  // Helper to recalculate column conversions (interpolations)
+  // Helper to recalculate column conversions (interpolations) across the entire Jenjang
   const recalculateGradesWithInterpolation = (baseGrades: LocalNilaiSiswa[]): LocalNilaiSiswa[] => {
-    const tp1AsliVals = baseGrades.map(g => g.tp1NilaiAsli);
-    const tp2AsliVals = baseGrades.map(g => g.tp2NilaiAsli);
-    const tp3AsliVals = baseGrades.map(g => g.tp3NilaiAsli !== undefined ? g.tp3NilaiAsli : '');
-    const tp4AsliVals = baseGrades.map(g => g.tp4NilaiAsli !== undefined ? g.tp4NilaiAsli : '');
-    const ujianAsliVals = baseGrades.map(g => g.nilaiUjianAsli);
+    if (!activeAssignment || !activePeriod) {
+      return baseGrades;
+    }
+    const jenjangEval = evaluateJenjangGrades({
+      db,
+      activePeriod,
+      activeMapelId: activeAssignment.mapelId,
+      activeKelasId: activeAssignment.kelasId,
+      activeKelasNama: activeAssignment.kelasNama,
+      activeGrades: baseGrades,
+      activeTPs
+    });
 
     return baseGrades.map(g => ({
       ...g,
-      tp1Nilai: getInterpolatedValueForColumn(g.tp1NilaiAsli, tp1AsliVals),
-      tp2Nilai: getInterpolatedValueForColumn(g.tp2NilaiAsli, tp2AsliVals),
-      tp3Nilai: g.tp3NilaiAsli !== undefined ? getInterpolatedValueForColumn(g.tp3NilaiAsli, tp3AsliVals) : undefined,
-      tp4Nilai: g.tp4NilaiAsli !== undefined ? getInterpolatedValueForColumn(g.tp4NilaiAsli, tp4AsliVals) : undefined,
-      nilaiUjian: getInterpolatedValueForColumn(g.nilaiUjianAsli, ujianAsliVals)
+      tp1Nilai: getInterpolatedValueForColumn(g.tp1NilaiAsli, jenjangEval.columnPools.tp1),
+      tp2Nilai: getInterpolatedValueForColumn(g.tp2NilaiAsli, jenjangEval.columnPools.tp2),
+      tp3Nilai: g.tp3NilaiAsli !== undefined ? getInterpolatedValueForColumn(g.tp3NilaiAsli, jenjangEval.columnPools.tp3) : undefined,
+      tp4Nilai: g.tp4NilaiAsli !== undefined ? getInterpolatedValueForColumn(g.tp4NilaiAsli, jenjangEval.columnPools.tp4) : undefined,
+      nilaiUjian: getInterpolatedValueForColumn(g.nilaiUjianAsli, jenjangEval.columnPools.ujian)
     }));
   };
+
+  // Evaluasi kelengkapan nilai & statistik konversi per-jenjang (1 mapel 1 jenjang)
+  const jenjangEvaluation = React.useMemo(() => {
+    if (!activeAssignment || !activePeriod) return null;
+    return evaluateJenjangGrades({
+      db,
+      activePeriod,
+      activeMapelId: activeAssignment.mapelId,
+      activeKelasId: activeAssignment.kelasId,
+      activeKelasNama: activeAssignment.kelasNama,
+      activeGrades: grades,
+      activeTPs
+    });
+  }, [db, activePeriod, activeAssignment, grades, activeTPs]);
+
+  const isJenjangComplete = Boolean(jenjangEvaluation?.isJenjangComplete);
+
+  // Tutup modal print secara otomatis jika status jenjang berubah menjadi belum lengkap
+  useEffect(() => {
+    if (isPrintModalOpen && !isJenjangComplete) {
+      setIsPrintModalOpen(false);
+    }
+  }, [isPrintModalOpen, isJenjangComplete]);
+
+  // Cek apakah nilai konversi tersimpan di database untuk kelas aktif perlu diperbarui akibat perubahan nilai kelas lain se-jenjang
+  const hasOutdatedSavedConversion = React.useMemo(() => {
+    if (!activeAssignment || !activePeriod || isDirtyRef.current || grades.length === 0) return false;
+    return grades.some(g => {
+      const dbKey = `${activePeriod.id}_${g.siswaId}_${activeAssignment.mapelId}`;
+      const existing = db.nilaiSiswa.find(n => n.id === dbKey);
+      if (!existing) return false;
+      const calcTp1 = g.tp1Nilai === '' ? 0 : g.tp1Nilai;
+      const calcTp2 = g.tp2Nilai === '' ? 0 : g.tp2Nilai;
+      const calcUjian = g.nilaiUjian === '' ? 0 : g.nilaiUjian;
+      return (
+        existing.tp1Nilai !== calcTp1 ||
+        existing.tp2Nilai !== calcTp2 ||
+        existing.nilaiUjian !== calcUjian ||
+        (g.tp3Nilai !== undefined && existing.tp3Nilai !== (g.tp3Nilai === '' ? 0 : g.tp3Nilai)) ||
+        (g.tp4Nilai !== undefined && existing.tp4Nilai !== (g.tp4Nilai === '' ? 0 : g.tp4Nilai))
+      );
+    });
+  }, [grades, db.nilaiSiswa, activeAssignment, activePeriod]);
 
   // Handle individual numeric inputs for original values and trigger reciprocal updates
   const handleNumChange = (studentId: string, field: 'tp1NilaiAsli' | 'tp2NilaiAsli' | 'tp3NilaiAsli' | 'tp4NilaiAsli' | 'nilaiUjianAsli' | 'nilaiPsts' | 'nilaiRaportManual', value: string) => {
@@ -1069,8 +1100,20 @@ export function GuruNilai({ db, guruId, onUpdate }: GuruNilaiProps) {
     setMessage("Sedang menyimpan nilai siswa ke database...");
 
     try {
+      // Pastikan nilai konversi memakai pool se-jenjang paling mutakhir sebelum disimpan
+      const latestGrades = recalculateGradesWithInterpolation(grades);
+      const freshJenjangEval = evaluateJenjangGrades({
+        db,
+        activePeriod,
+        activeMapelId: activeAssignment.mapelId,
+        activeKelasId: activeAssignment.kelasId,
+        activeKelasNama: activeAssignment.kelasNama,
+        activeGrades: latestGrades,
+        activeTPs
+      });
+
       // Convert local grades to the schema's NilaiSiswa structures
-      const updatedEntries: NilaiSiswa[] = grades.map(g => {
+      const updatedEntries: NilaiSiswa[] = latestGrades.map(g => {
         const dbKey = `${activePeriod.id}_${g.siswaId}_${activeAssignment.mapelId}`;
         const finalVal = calculateNilaiAkhirLocal(g);
         const descVal = g.capaianKompetensi.trim() || generateDescFromAsli(g) || 'Menunjukkan penguasaan yang baik dalam mencapai capaian pembelajaran yang ditetapkan.';
@@ -1096,6 +1139,86 @@ export function GuruNilai({ db, guruId, onUpdate }: GuruNilaiProps) {
         };
       });
 
+      // Sinkronkan juga nilai konversi pada kelas lain dalam 1 jenjang & mapel ini yang diampu oleh guru ini (mematuhi RLS)
+      const activeJenjangNum = parseKelasInfo(activeAssignment.kelasNama).jenjangNum;
+      const otherSameJenjangClassIds = new Set(
+        activePeriod.snapshotKelas
+          .filter(k => {
+            if (k.id === activeAssignment.kelasId) return false;
+            if (activeJenjangNum !== 999) {
+              return parseKelasInfo(k.nama).jenjangNum === activeJenjangNum;
+            }
+            return false;
+          })
+          .map(k => k.id)
+      );
+      const otherSameJenjangStudentIds = new Set(
+        activePeriod.snapshotSiswa
+          .filter(s => otherSameJenjangClassIds.has(s.kelasId))
+          .map(s => s.id)
+      );
+
+      let pstsLookupPeriodId: string | null = null;
+      if (activePeriod.tipeUjian === 'PSAS1' || activePeriod.tipeUjian === 'PSAT') {
+        const targetTipe = activePeriod.tipeUjian === 'PSAS1' ? 'PSTS1' : 'PSTS2';
+        const targetPeriod = db.periodList.find(p =>
+          p.tahunAjaran === activePeriod.tahunAjaran &&
+          p.semester === activePeriod.semester &&
+          p.tipeUjian === targetTipe
+        );
+        if (targetPeriod) pstsLookupPeriodId = targetPeriod.id;
+      }
+
+      const syncedOtherClassEntries: NilaiSiswa[] = [];
+      for (const existing of db.nilaiSiswa) {
+        if (
+          existing.periodeId === activePeriod.id &&
+          existing.mapelId === activeAssignment.mapelId &&
+          existing.guruId === guruId &&
+          otherSameJenjangStudentIds.has(existing.siswaId)
+        ) {
+          const rawTp1 = existing.tp1NilaiAsli !== undefined ? (existing.tp1NilaiAsli > 0 ? existing.tp1NilaiAsli : '') : (existing.tp1Nilai && existing.tp1Nilai > 0 ? existing.tp1Nilai : '');
+          const rawTp2 = existing.tp2NilaiAsli !== undefined ? (existing.tp2NilaiAsli > 0 ? existing.tp2NilaiAsli : '') : (existing.tp2Nilai && existing.tp2Nilai > 0 ? existing.tp2Nilai : '');
+          const rawTp3 = existing.tp3NilaiAsli !== undefined ? (existing.tp3NilaiAsli > 0 ? existing.tp3NilaiAsli : '') : (existing.tp3Nilai !== undefined ? (existing.tp3Nilai > 0 ? existing.tp3Nilai : '') : undefined);
+          const rawTp4 = existing.tp4NilaiAsli !== undefined ? (existing.tp4NilaiAsli > 0 ? existing.tp4NilaiAsli : '') : (existing.tp4Nilai !== undefined ? (existing.tp4Nilai > 0 ? existing.tp4Nilai : '') : undefined);
+          const rawUjian = existing.nilaiUjianAsli !== undefined ? (existing.nilaiUjianAsli > 0 ? existing.nilaiUjianAsli : '') : (existing.nilaiUjian && existing.nilaiUjian > 0 ? existing.nilaiUjian : '');
+
+          const convTp1 = getInterpolatedValueForColumn(rawTp1, freshJenjangEval.columnPools.tp1);
+          const convTp2 = getInterpolatedValueForColumn(rawTp2, freshJenjangEval.columnPools.tp2);
+          const convTp3 = rawTp3 !== undefined ? getInterpolatedValueForColumn(rawTp3, freshJenjangEval.columnPools.tp3) : undefined;
+          const convTp4 = rawTp4 !== undefined ? getInterpolatedValueForColumn(rawTp4, freshJenjangEval.columnPools.tp4) : undefined;
+          const convUjian = getInterpolatedValueForColumn(rawUjian, freshJenjangEval.columnPools.ujian);
+
+          const validScores: number[] = [];
+          if (typeof convTp1 === 'number' && convTp1 > 0) validScores.push(convTp1);
+          if (typeof convTp2 === 'number' && convTp2 > 0) validScores.push(convTp2);
+          if (activeTPs?.tp3 && typeof convTp3 === 'number' && convTp3 > 0) validScores.push(convTp3);
+          if (activeTPs?.tp4 && typeof convTp4 === 'number' && convTp4 > 0) validScores.push(convTp4);
+
+          if (pstsLookupPeriodId) {
+            const pstsRec = db.nilaiSiswa.find(n => n.id === `${pstsLookupPeriodId}_${existing.siswaId}_${activeAssignment.mapelId}`);
+            if (pstsRec && typeof pstsRec.nilaiAkhir === 'number' && pstsRec.nilaiAkhir > 0) {
+              validScores.push(pstsRec.nilaiAkhir);
+            }
+          }
+          if (typeof convUjian === 'number' && convUjian > 0) validScores.push(convUjian);
+
+          const nextFinal = validScores.length > 0
+            ? Math.round(validScores.reduce((acc, v) => acc + v, 0) / validScores.length)
+            : existing.nilaiAkhir;
+
+          syncedOtherClassEntries.push({
+            ...existing,
+            tp1Nilai: convTp1 === '' ? 0 : convTp1,
+            tp2Nilai: convTp2 === '' ? 0 : convTp2,
+            tp3Nilai: convTp3 === undefined ? undefined : (convTp3 === '' ? 0 : convTp3),
+            tp4Nilai: convTp4 === undefined ? undefined : (convTp4 === '' ? 0 : convTp4),
+            nilaiUjian: convUjian === '' ? 0 : convUjian,
+            nilaiAkhir: nextFinal
+          });
+        }
+      }
+
       // Also prepare database records for PSTS periods if user modified them
       let mergedPstsList: NilaiSiswa[] = [];
       if (activePeriod.tipeUjian === 'PSAS1' || activePeriod.tipeUjian === 'PSAT') {
@@ -1106,7 +1229,7 @@ export function GuruNilai({ db, guruId, onUpdate }: GuruNilaiProps) {
           p.tipeUjian === targetTipe
         );
         if (targetPeriod) {
-          grades.forEach(g => {
+          latestGrades.forEach(g => {
             if (typeof g.nilaiPsts === 'number') {
               const pstsKey = `${targetPeriod.id}_${g.siswaId}_${activeAssignment.mapelId}`;
               const existingPsts = db.nilaiSiswa.find(n => n.id === pstsKey);
@@ -1136,13 +1259,22 @@ export function GuruNilai({ db, guruId, onUpdate }: GuruNilaiProps) {
 
       // Merge into db
       const updatedKeys = updatedEntries.map(e => e.id);
+      const otherClassKeys = syncedOtherClassEntries.map(e => e.id);
       const pstsKeys = mergedPstsList.map(e => e.id);
       
       const filteredMasterNilai = db.nilaiSiswa.filter(master => 
-        !updatedKeys.includes(master.id) && !pstsKeys.includes(master.id)
+        !updatedKeys.includes(master.id) &&
+        !otherClassKeys.includes(master.id) &&
+        !pstsKeys.includes(master.id)
       );
-      const mergedNilaiList = [...filteredMasterNilai, ...updatedEntries, ...mergedPstsList];
+      const mergedNilaiList = [
+        ...filteredMasterNilai,
+        ...updatedEntries,
+        ...syncedOtherClassEntries,
+        ...mergedPstsList
+      ];
 
+      setGrades(latestGrades);
       const res: any = await onUpdate({
         ...db,
         nilaiSiswa: mergedNilaiList
@@ -1158,7 +1290,11 @@ export function GuruNilai({ db, guruId, onUpdate }: GuruNilaiProps) {
       if (res?.queuedForSync) {
         setMessage("Nilai siswa tersimpan aman di perangkat lokal & antrean sinkronisasi cloud. Data Anda aman dan otomatis terkirim saat koneksi stabil.");
       } else {
-        setMessage("Semua nilai siswa (termasuk kelengkapan Rerata PSTS) BERHASIL disimpan & disinkronkan ke Cloud Supabase!");
+        setMessage(
+          syncedOtherClassEntries.length > 0
+            ? `Semua nilai siswa & sinkronisasi konversi Jenjang ${activeAssignmentJenjang} (${syncedOtherClassEntries.length} data siswa kelas sejawat Anda di jenjang ini) BERHASIL disimpan ke Cloud Supabase!`
+            : "Semua nilai siswa (termasuk konversi per Jenjang & Rerata PSTS) BERHASIL disimpan & disinkronkan ke Cloud Supabase!"
+        );
       }
     } catch (err: any) {
       console.error("Save error:", err);
@@ -1456,6 +1592,107 @@ export function GuruNilai({ db, guruId, onUpdate }: GuruNilaiProps) {
             <div className="p-3 bg-emerald-50 text-emerald-800 border border-emerald-250 text-xs font-semibold rounded-xl flex items-center gap-1.5">
               <CheckCircle className="w-4 h-4 text-emerald-600" />
               {message}
+            </div>
+          )}
+
+          {/* Status Konversi Nilai Per Jenjang (Ringkas) */}
+          {jenjangEvaluation && (
+            <div
+              className={`px-4 py-3 rounded-xl border space-y-2.5 ${
+                isJenjangComplete
+                  ? 'bg-emerald-50/70 border-emerald-200 text-emerald-950'
+                  : 'bg-amber-50/80 border-amber-200 text-amber-950'
+              }`}
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <div
+                    className={`p-1.5 rounded-lg shrink-0 ${
+                      isJenjangComplete ? 'bg-emerald-600 text-white' : 'bg-amber-500 text-white'
+                    }`}
+                  >
+                    {isJenjangComplete ? <CheckCircle className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
+                  </div>
+                  <div className="text-xs leading-snug">
+                    <span className="font-bold">
+                      {isJenjangComplete
+                        ? `Konversi Jenjang ${jenjangEvaluation.jenjangStr} (${activeAssignment.mapelNama}) Lengkap`
+                        : `Konversi Jenjang ${jenjangEvaluation.jenjangStr} (${activeAssignment.mapelNama}) Belum Selesai`}
+                    </span>
+                    <span className="text-[11px] opacity-80 block sm:inline sm:ml-2">
+                      {isJenjangComplete
+                        ? 'Semua kelas terisi, cetak data kelas dibuka.'
+                        : `Cetak dikunci sampai ${jenjangEvaluation.incompleteStudents} siswa tersisa selesai diinput.`}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Ringkasan inline per kelas */}
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {jenjangEvaluation.classBreakdown.map(cls => {
+                    const ownAssignmentIdx = assignments.findIndex(
+                      a => a.kelasId === cls.kelasId && a.mapelId === activeAssignment.mapelId
+                    );
+                    const canSwitchTo = ownAssignmentIdx >= 0 && !cls.isActiveClass;
+                    const tooltip = [
+                      cls.teacherId === guruId ? 'Pengampu: Anda' : `Guru: ${cls.teacherName}`,
+                      cls.isComplete ? 'Lengkap' : `Kurang ${cls.missingStudents} siswa`
+                    ].join(' • ');
+
+                    return (
+                      <button
+                        key={cls.kelasId}
+                        type="button"
+                        disabled={!canSwitchTo}
+                        onClick={() => {
+                          if (!canSwitchTo) return;
+                          if (isDirtyRef.current) {
+                            setMessage('Simpan atau batalkan perubahan nilai di kelas ini terlebih dahulu sebelum berpindah kelas.');
+                            return;
+                          }
+                          setTempIdx(ownAssignmentIdx);
+                          setSelectedIdx(ownAssignmentIdx);
+                        }}
+                        title={canSwitchTo ? `${tooltip} (Klik untuk buka)` : tooltip}
+                        className={`px-2 py-1 rounded-lg border text-[10px] font-semibold inline-flex items-center gap-1.5 transition-colors ${
+                          cls.isActiveClass
+                            ? 'bg-white border-emerald-400 text-slate-900 shadow-3xs'
+                            : canSwitchTo
+                              ? 'bg-white/80 hover:bg-white border-slate-200 text-slate-700 cursor-pointer'
+                              : 'bg-white/60 border-slate-200/80 text-slate-600 cursor-default'
+                        }`}
+                      >
+                        <span>{cls.kelasNama}</span>
+                        <span
+                          className={`font-mono font-bold px-1 rounded ${
+                            cls.isComplete ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-700'
+                          }`}
+                        >
+                          {cls.completedStudents}/{cls.totalStudents}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {hasOutdatedSavedConversion && (
+                <div className="pt-2 border-t border-black/5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-blue-900">
+                  <span className="flex items-center gap-1.5 font-medium">
+                    <Info className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                    Rentang konversi Jenjang {jenjangEvaluation.jenjangStr} berubah; klik simpan untuk memperbarui nilai di database.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleSaveAll}
+                    disabled={isSaving}
+                    className="px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white text-[10px] font-bold rounded-lg inline-flex items-center gap-1 shrink-0 cursor-pointer self-start sm:self-auto"
+                  >
+                    <Save className="w-3 h-3" />
+                    Simpan Pembaruan
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
@@ -1763,31 +2000,64 @@ export function GuruNilai({ db, guruId, onUpdate }: GuruNilaiProps) {
             </div>
 
             {/* Bottom Actions */}
-            <div className="p-4 bg-slate-50 border-t border-slate-100 flex justify-end items-center gap-3">
-              <button
-                onClick={() => setIsPrintModalOpen(true)}
-                className="px-5 py-2.5 bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold rounded-xl shadow-lg shadow-sky-600/10 active:scale-95 transition-all inline-flex items-center gap-1.5 border border-sky-500/10"
-              >
-                <Printer className="w-4 h-4" />
-                Cetak / Print Data Kelas
-              </button>
-              <button
-                onClick={handleSaveAll}
-                disabled={isSaving}
-                className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-400 text-white text-xs font-bold rounded-xl shadow-lg shadow-emerald-600/10 active:scale-95 transition-all inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                {isSaving ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    Menyimpan ke Cloud...
-                  </>
-                ) : (
-                  <>
-                    <Save className="w-4 h-4" />
-                    Simpan Desk Kerja & Nilai Raport
-                  </>
-                )}
-              </button>
+            <div className="p-4 bg-slate-50 border-t border-slate-100 flex flex-col sm:flex-row justify-between items-stretch sm:items-center gap-3">
+              {!isJenjangComplete && jenjangEvaluation ? (
+                <div className="flex items-center gap-2 text-[11px] font-semibold text-amber-900 bg-amber-50 border border-amber-200 px-3 py-2 rounded-xl">
+                  <Lock className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span>
+                    Cetak Data Kelas dikunci: lengkapi semua nilai mapel <strong>{activeAssignment.mapelNama}</strong> di <strong>Jenjang {jenjangEvaluation.jenjangStr}</strong> ({jenjangEvaluation.completedStudents}/{jenjangEvaluation.totalStudents} siswa selesai) agar konversi final.
+                  </span>
+                </div>
+              ) : (
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-800">
+                  <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>Konversi Jenjang {activeAssignmentJenjang} lengkap & siap dicetak.</span>
+                </div>
+              )}
+              <div className="flex items-center justify-end gap-3 shrink-0">
+                <button
+                  type="button"
+                  disabled={!isJenjangComplete}
+                  onClick={() => {
+                    if (!isJenjangComplete) {
+                      setMessage(`Tidak dapat mencetak: semua nilai mapel ${activeAssignment.mapelNama} pada Jenjang ${activeAssignmentJenjang} belum selesai diinput.`);
+                      return;
+                    }
+                    setIsPrintModalOpen(true);
+                  }}
+                  title={
+                    isJenjangComplete
+                      ? 'Cetak / Print Data Kelas (Konversi Per Jenjang Sudah Final)'
+                      : `Terkunci: Lengkapi seluruh nilai mapel ${activeAssignment.mapelNama} di Jenjang ${activeAssignmentJenjang} terlebih dahulu`
+                  }
+                  className={`px-5 py-2.5 text-xs font-bold rounded-xl transition-all inline-flex items-center gap-1.5 border ${
+                    isJenjangComplete
+                      ? 'bg-sky-600 hover:bg-sky-700 text-white shadow-lg shadow-sky-600/10 active:scale-95 border-sky-500/10 cursor-pointer'
+                      : 'bg-slate-200 text-slate-500 border-slate-300 cursor-not-allowed shadow-none'
+                  }`}
+                >
+                  {isJenjangComplete ? <Printer className="w-4 h-4" /> : <Lock className="w-4 h-4" />}
+                  Cetak / Print Data Kelas
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveAll}
+                  disabled={isSaving}
+                  className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-400 text-white text-xs font-bold rounded-xl shadow-lg shadow-emerald-600/10 active:scale-95 transition-all inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {isSaving ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      Menyimpan ke Cloud...
+                    </>
+                  ) : (
+                    <>
+                      <Save className="w-4 h-4" />
+                      Simpan Desk Kerja & Nilai Raport
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
           </div>
 
@@ -1799,12 +2069,14 @@ export function GuruNilai({ db, guruId, onUpdate }: GuruNilaiProps) {
                   <Award className="w-4 h-4" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-bold text-slate-800">Rangkuman Hasil Penilaian Kelas</h3>
-                  <p className="text-[10px] text-slate-500 font-medium">Analisis nilai asli dan nilai katrol untuk mata pelajaran yang diajar</p>
+                  <h3 className="text-sm font-bold text-slate-800">Rangkuman Hasil Penilaian Kelas ({activeAssignment.kelasNama})</h3>
+                  <p className="text-[10px] text-slate-500 font-medium">
+                    Analisis nilai asli kelas dan nilai katrol berbasis rentang min–max Jenjang {activeAssignmentJenjang}
+                  </p>
                 </div>
               </div>
               <span className="text-[10px] bg-emerald-50 text-emerald-800 font-bold px-2 py-0.5 rounded-full border border-emerald-150">
-                Data Terhitung Otomatis
+                Konversi Per Jenjang ({activeAssignmentJenjang})
               </span>
             </div>
 
@@ -1937,7 +2209,7 @@ export function GuruNilai({ db, guruId, onUpdate }: GuruNilaiProps) {
       )}
 
       {/* Print Preview Modal for GuruNilai */}
-      {isPrintModalOpen && (
+      {isPrintModalOpen && isJenjangComplete && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-fadeIn print:bg-white print:p-0 print:static print:block overflow-y-auto">
           <div className="bg-white rounded-2xl max-w-5xl w-full shadow-2xl relative my-8 flex flex-col max-h-[90vh] print:max-h-none print:shadow-none print:border-none print:my-0 print:rounded-none">
             
@@ -2082,7 +2354,7 @@ export function GuruNilai({ db, guruId, onUpdate }: GuruNilaiProps) {
                   <div className="space-y-1">
                     <div>Nama Guru Pengampu : <span className="font-semibold">{activeTeacher?.nama}</span></div>
                     <div>NIK Guru : <span className="font-mono">{activeTeacher?.username || '-'}</span></div>
-                    <div>Jenis Penilaian : <span className="font-bold uppercase font-mono text-emerald-800 print:text-black">{formatTipeUjian(activePeriod?.tipeUjian)}</span></div>
+                    <div>Jenis Penilaian : <span className="font-bold uppercase font-mono text-emerald-800 print:text-black">{formatTipeUjian(activePeriod?.tipeUjian)}</span> <span className="text-[10px] text-slate-500 print:text-black">(Konversi Final Jenjang {activeAssignmentJenjang})</span></div>
                   </div>
                 </div>
 

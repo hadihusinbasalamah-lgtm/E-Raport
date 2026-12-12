@@ -206,6 +206,17 @@ export default function App() {
       });
     }
 
+    // PROTEKSI DATA MASTER (RBAC): Guru tidak memiliki hak akses mengubah master data
+    if (session.role === 'guru') {
+      updatedDb.kelas = dbRef.current.kelas;
+      updatedDb.mapel = dbRef.current.mapel;
+      updatedDb.periodList = dbRef.current.periodList;
+      updatedDb.adminUsername = dbRef.current.adminUsername;
+      updatedDb.adminPasswordKey = dbRef.current.adminPasswordKey;
+      updatedDb.activePeriodId = dbRef.current.activePeriodId;
+      updatedDb.siswa = dbRef.current.siswa;
+    }
+
     setDb(updatedDb);
     saveDatabase(updatedDb);
 
