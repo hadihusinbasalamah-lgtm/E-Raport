@@ -2200,7 +2200,7 @@ export function GuruNilai({ db, guruId, onUpdate }: GuruNilaiProps) {
                   <div className="space-y-1">
                     <div>Nama Guru Pengampu : <span className="font-semibold">{activeTeacher?.nama}</span></div>
                     <div>NIK Guru : <span className="font-mono">{activeTeacher?.username || '-'}</span></div>
-                    <div>Jenis Penilaian : <span className="font-bold uppercase font-mono text-emerald-800 print:text-black">{formatTipeUjian(activePeriod?.tipeUjian)}</span> <span className="text-[10px] text-slate-500 print:text-black">(Konversi Per Kelas {activeAssignment?.kelasNama})</span></div>
+                    <div>Jenis Penilaian : <span className="font-bold uppercase font-mono text-emerald-800 print:text-black">{formatTipeUjian(activePeriod?.tipeUjian)}</span></div>
                   </div>
                 </div>
 
