@@ -996,6 +996,22 @@ export function GuruNilai({ db, guruId, onUpdate }: GuruNilaiProps) {
     return duplicates;
   };
 
+  // Format teks TP untuk disisipkan ke kalimat deskripsi:
+  // Hanya huruf pertama di awal kalimat TP yang diturunkan ke huruf kecil (kecuali kata pertama memang singkatan/nama dengan huruf kapital lain),
+  // sedangkan kata-kata lain yang mengandung huruf besar (nama tempat, nama tokoh, istilah, dll.) tetap dipertahankan.
+  const formatTpTextForDesc = (rawTp: string): string => {
+    const trimmed = rawTp.trim().replace(/\.+$/, '');
+    if (!trimmed) return '';
+    const match = trimmed.match(/^(\S+)([\s\S]*)$/);
+    if (!match) return trimmed;
+    const [, firstWord, rest] = match;
+    const hasInnerUppercase = /[A-ZÀ-ÖØ-Þ]/.test(firstWord.slice(1));
+    const formattedFirst = hasInnerUppercase
+      ? firstWord
+      : firstWord.charAt(0).toLowerCase() + firstWord.slice(1);
+    return `${formattedFirst}${rest}`;
+  };
+
   // Helper untuk menentukan deskripsi capaian kompetensi strictly berdasarkan Nilai Asli TP (Kurikulum Merdeka)
   const generateDescFromAsli = (record: LocalNilaiSiswa): string => {
     if (!activeTPs) return '';
@@ -1022,15 +1038,18 @@ export function GuruNilai({ db, guruId, onUpdate }: GuruNilaiProps) {
     const best = sorted[0];
     const weakest = sorted[sorted.length - 1];
 
+    const bestLabel = formatTpTextForDesc(best.label);
+    const weakestLabel = formatTpTextForDesc(weakest.label);
+
     let desc = '';
     if (best.score >= 80) {
-      desc += `Menunjukkan penguasaan sangat baik dalam ${best.label.toLowerCase()}.`;
+      desc += `Menunjukkan penguasaan sangat baik dalam ${bestLabel}.`;
     } else {
-      desc += `Menunjukkan penguasaan yang cukup baik dalam hal ${best.label.toLowerCase()}.`;
+      desc += `Menunjukkan penguasaan yang cukup baik dalam hal ${bestLabel}.`;
     }
 
     if (best !== weakest && best.label !== weakest.label && weakest.score < best.score) {
-      desc += ` Serta perlu bimbingan dalam ${weakest.label.toLowerCase()}.`;
+      desc += ` Serta perlu bimbingan dalam ${weakestLabel}.`;
     }
 
     return desc;
