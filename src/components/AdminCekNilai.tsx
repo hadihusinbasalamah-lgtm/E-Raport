@@ -139,17 +139,65 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
     });
   }, [selectedKelasId, selectedMapelId, currentGurus]);
 
-  // Find TP defined for this subject and jenjang
+  // Find TP defined for this subject and jenjang (matching GuruNilai lookup priority)
   const activeTP = useMemo(() => {
     if (!activeKelas || !activeMapel || !activePeriod) return null;
-    return allTPs.find(tp => {
-      const periMatch = tp.periodeId === activePeriod.id;
-      const mapelMatch = tp.mapelId === activeMapel.id;
-      const kelasMatch = tp.kelasId === activeKelas.id;
-      const teacherMatch = assignedTeacher ? tp.guruId === assignedTeacher.id : true;
-      return periMatch && mapelMatch && (kelasMatch || teacherMatch);
-    }) || allTPs.find(tp => tp.mapelId === activeMapel.id && tp.periodeId === activePeriod.id);
+    const targetJenjang = parseKelasInfo(activeKelas.nama).jenjangStr;
+    return (
+      allTPs.find(tp =>
+        tp.periodeId === activePeriod.id &&
+        tp.mapelId === activeMapel.id &&
+        (assignedTeacher ? tp.guruId === assignedTeacher.id : true) &&
+        (tp.kelasId === targetJenjang || tp.kelasId === activeKelas.id)
+      ) ||
+      allTPs.find(tp =>
+        tp.periodeId === activePeriod.id &&
+        tp.mapelId === activeMapel.id &&
+        (tp.kelasId === targetJenjang || tp.kelasId === activeKelas.id)
+      ) ||
+      allTPs.find(tp =>
+        tp.periodeId === activePeriod.id &&
+        tp.mapelId === activeMapel.id &&
+        (assignedTeacher ? tp.guruId === assignedTeacher.id : true)
+      ) ||
+      allTPs.find(tp => tp.mapelId === activeMapel.id && tp.periodeId === activePeriod.id) ||
+      null
+    );
   }, [activeKelas, activeMapel, activePeriod, allTPs, assignedTeacher]);
+
+  // PSTS lookup configuration (for PSAS 1 -> PSTS 1, PSAT -> PSTS 2)
+  const isPstsPeriod = activePeriod?.tipeUjian === 'PSAS1' || activePeriod?.tipeUjian === 'PSAT';
+  const pstsLabel = activePeriod?.tipeUjian === 'PSAS1' ? 'Nilai PSTS 1' : 'Nilai PSTS 2';
+  const pstsTargetPeriod = useMemo(() => {
+    if (!activePeriod || !isPstsPeriod) return null;
+    const targetTipe = activePeriod.tipeUjian === 'PSAS1' ? 'PSTS1' : 'PSTS2';
+    return db.periodList.find(p =>
+      p.tahunAjaran === activePeriod.tahunAjaran &&
+      p.semester === activePeriod.semester &&
+      p.tipeUjian === targetTipe
+    ) || null;
+  }, [activePeriod, isPstsPeriod, db.periodList]);
+
+  const getPstsValue = (studentId: string, mapelId: string): number | '' => {
+    if (!pstsTargetPeriod) return '';
+    const exactKey = `${pstsTargetPeriod.id}_${studentId}_${mapelId}`;
+    let pstsRecord = allNilai.find(n => n.id === exactKey);
+    if (!pstsRecord) {
+      const targetMapelName = (currentMapels.find(m => m.id === mapelId) || db.mapel.find(m => m.id === mapelId))?.nama.trim().toLowerCase();
+      pstsRecord = allNilai.find(n => {
+        if (n.periodeId !== pstsTargetPeriod.id || n.siswaId !== studentId) return false;
+        if (n.mapelId === mapelId) return true;
+        if (targetMapelName) {
+          const m = currentMapels.find(mp => mp.id === n.mapelId) || db.mapel.find(mp => mp.id === n.mapelId);
+          return Boolean(m && m.nama.trim().toLowerCase() === targetMapelName);
+        }
+        return false;
+      });
+    }
+    return pstsRecord && typeof pstsRecord.nilaiAkhir === 'number' && pstsRecord.nilaiAkhir > 0
+      ? pstsRecord.nilaiAkhir
+      : '';
+  };
 
   // Students in selected class, sorted by noAbsen then nama
   const studentsInKelas = useMemo(() => {
@@ -175,6 +223,8 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
         (n.periodeId === activePeriod.id || !n.periodeId)
       );
 
+      const nilaiPsts = getPstsValue(student.id, selectedMapelId);
+
       const hasAnyGrade = record && (
         record.tp1Nilai !== undefined || 
         record.tp1NilaiAsli !== undefined || 
@@ -189,6 +239,40 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
         (record.nilaiUjian !== undefined || record.nilaiUjianAsli !== undefined) &&
         typeof record.nilaiAkhir === 'number';
 
+      const tp1Asli = record?.tp1NilaiAsli ?? (record?.tp1Nilai !== undefined ? record.tp1Nilai : '');
+      const tp1Konversi = record?.tp1Nilai ?? (record?.tp1NilaiAsli !== undefined ? record.tp1NilaiAsli : '');
+      const tp2Asli = record?.tp2NilaiAsli ?? (record?.tp2Nilai !== undefined ? record.tp2Nilai : '');
+      const tp2Konversi = record?.tp2Nilai ?? (record?.tp2NilaiAsli !== undefined ? record.tp2NilaiAsli : '');
+      const tp3Asli = record?.tp3NilaiAsli ?? (record?.tp3Nilai !== undefined ? record.tp3Nilai : '');
+      const tp3Konversi = record?.tp3Nilai ?? (record?.tp3NilaiAsli !== undefined ? record.tp3NilaiAsli : '');
+      const tp4Asli = record?.tp4NilaiAsli ?? (record?.tp4Nilai !== undefined ? record.tp4Nilai : '');
+      const tp4Konversi = record?.tp4Nilai ?? (record?.tp4NilaiAsli !== undefined ? record.tp4NilaiAsli : '');
+      const ujianAsli = record?.nilaiUjianAsli ?? (record?.nilaiUjian !== undefined ? record.nilaiUjian : '');
+      const ujianKonversi = record?.nilaiUjian ?? (record?.nilaiUjianAsli !== undefined ? record.nilaiUjianAsli : '');
+
+      // Samakan perhitungan Nilai Akhir dengan dashboard GuruNilai.tsx saat TP/Ujian terisi
+      let nilaiAkhir: number | '' = typeof record?.nilaiAkhir === 'number' ? record.nilaiAkhir : '';
+      if (record) {
+        const validScores: number[] = [];
+        if (typeof tp1Konversi === 'number' && tp1Konversi > 0) validScores.push(tp1Konversi);
+        if (typeof tp2Konversi === 'number' && tp2Konversi > 0) validScores.push(tp2Konversi);
+        if (activeTP?.tp3 && typeof tp3Konversi === 'number' && tp3Konversi > 0) validScores.push(tp3Konversi);
+        if (activeTP?.tp4 && typeof tp4Konversi === 'number' && tp4Konversi > 0) validScores.push(tp4Konversi);
+        if (isPstsPeriod && typeof nilaiPsts === 'number' && nilaiPsts > 0) validScores.push(nilaiPsts);
+        if (typeof ujianKonversi === 'number' && ujianKonversi > 0) validScores.push(ujianKonversi);
+
+        const hasComponentInput =
+          (typeof tp1Konversi === 'number' && tp1Konversi > 0) ||
+          (typeof tp2Konversi === 'number' && tp2Konversi > 0) ||
+          (activeTP?.tp3 && typeof tp3Konversi === 'number' && tp3Konversi > 0) ||
+          (activeTP?.tp4 && typeof tp4Konversi === 'number' && tp4Konversi > 0) ||
+          (typeof ujianKonversi === 'number' && ujianKonversi > 0);
+
+        if (hasComponentInput && validScores.length > 0) {
+          nilaiAkhir = Math.round(validScores.reduce((a, b) => a + b, 0) / validScores.length);
+        }
+      }
+
       return {
         idx: idx + 1,
         noAbsen: student.noAbsen ?? (idx + 1),
@@ -197,22 +281,24 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
         hasAnyGrade,
         isComplete,
         // TP 1
-        tp1Asli: record?.tp1NilaiAsli ?? (record?.tp1Nilai !== undefined ? record.tp1Nilai : ''),
-        tp1Konversi: record?.tp1Nilai ?? (record?.tp1NilaiAsli !== undefined ? record.tp1NilaiAsli : ''),
+        tp1Asli,
+        tp1Konversi,
         // TP 2
-        tp2Asli: record?.tp2NilaiAsli ?? (record?.tp2Nilai !== undefined ? record.tp2Nilai : ''),
-        tp2Konversi: record?.tp2Nilai ?? (record?.tp2NilaiAsli !== undefined ? record.tp2NilaiAsli : ''),
+        tp2Asli,
+        tp2Konversi,
         // TP 3
-        tp3Asli: record?.tp3NilaiAsli ?? (record?.tp3Nilai !== undefined ? record.tp3Nilai : ''),
-        tp3Konversi: record?.tp3Nilai ?? (record?.tp3NilaiAsli !== undefined ? record.tp3NilaiAsli : ''),
+        tp3Asli,
+        tp3Konversi,
         // TP 4
-        tp4Asli: record?.tp4NilaiAsli ?? (record?.tp4Nilai !== undefined ? record.tp4Nilai : ''),
-        tp4Konversi: record?.tp4Nilai ?? (record?.tp4NilaiAsli !== undefined ? record.tp4NilaiAsli : ''),
+        tp4Asli,
+        tp4Konversi,
+        // PSTS
+        nilaiPsts,
         // Ujian
-        ujianAsli: record?.nilaiUjianAsli ?? (record?.nilaiUjian !== undefined ? record.nilaiUjian : ''),
-        ujianKonversi: record?.nilaiUjian ?? (record?.nilaiUjianAsli !== undefined ? record.nilaiUjianAsli : ''),
+        ujianAsli,
+        ujianKonversi,
         // Final
-        nilaiAkhir: typeof record?.nilaiAkhir === 'number' ? record.nilaiAkhir : '',
+        nilaiAkhir,
         capaian: record?.capaianKompetensi || ''
       };
     }).filter(row => {
@@ -228,7 +314,7 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
       if (statusFilter === 'UNGRADED') return !row.hasAnyGrade;
       return true;
     });
-  }, [studentsInKelas, allNilai, selectedMapelId, activePeriod, searchTerm, statusFilter]);
+  }, [studentsInKelas, allNilai, selectedMapelId, activePeriod, activeTP, isPstsPeriod, pstsTargetPeriod, currentMapels, db.mapel, searchTerm, statusFilter]);
 
   // Statistics for current selected class & mapel
   const classStats = useMemo(() => {
@@ -263,6 +349,7 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
     const avgTp3Konv = calcAvg(r => r.tp3Konversi);
     const avgTp4Asli = calcAvg(r => r.tp4Asli);
     const avgTp4Konv = calcAvg(r => r.tp4Konversi);
+    const avgPsts = calcAvg(r => r.nilaiPsts);
     const avgUjianAsli = calcAvg(r => r.ujianAsli);
     const avgUjianKonv = calcAvg(r => r.ujianKonversi);
     const avgNilaiAkhir = calcAvg(r => r.nilaiAkhir);
@@ -292,6 +379,7 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
       avgTp3Konv,
       avgTp4Asli,
       avgTp4Konv,
+      avgPsts,
       avgUjianAsli,
       avgUjianKonv,
       avgNilaiAkhir,
@@ -461,6 +549,7 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
       const tp3Konversi = record?.tp3Nilai ?? (record?.tp3NilaiAsli !== undefined ? record.tp3NilaiAsli : '');
       const tp4Asli = record?.tp4NilaiAsli ?? (record?.tp4Nilai !== undefined ? record.tp4Nilai : '');
       const tp4Konversi = record?.tp4Nilai ?? (record?.tp4NilaiAsli !== undefined ? record.tp4NilaiAsli : '');
+      const nilaiPsts = getPstsValue(student.id, selectedMapelId);
       const ujianAsli = record?.nilaiUjianAsli ?? (record?.nilaiUjian !== undefined ? record.nilaiUjian : '');
       const ujianKonversi = record?.nilaiUjian ?? (record?.nilaiUjianAsli !== undefined ? record.nilaiUjianAsli : '');
       const nilaiAkhir = typeof record?.nilaiAkhir === 'number' && record.nilaiAkhir > 0 ? record.nilaiAkhir : '';
@@ -478,6 +567,7 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
         tp3Konversi,
         tp4Asli,
         tp4Konversi,
+        nilaiPsts,
         ujianAsli,
         ujianKonversi,
         nilaiAkhir,
@@ -573,7 +663,7 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
         maxAkhir: allAkhir.length > 0 ? Math.max(...allAkhir) : 0
       }
     };
-  }, [activePeriod, selectedMapelId, currentMapels, db.mapel, allNilai, paralelStudents, paralelClasses, currentGurus, searchTerm, paralelSortByRank]);
+  }, [activePeriod, selectedMapelId, currentMapels, db.mapel, allNilai, paralelStudents, paralelClasses, currentGurus, searchTerm, paralelSortByRank, pstsTargetPeriod]);
 
   // Mode B: Leger & Peringkat Paralel Semua Mapel dalam 1 Jenjang
   const paralelSubjects = useMemo(() => {
@@ -758,45 +848,53 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
   // Export Table to Excel (.xlsx)
   const handleExportExcel = () => {
     if (!activeKelas || !activeMapel || detailedRows.length === 0) {
-      alert("Tidak ada data untuk diekspor ke Excel.");
       return;
     }
 
-    const headers = [
+    const showTp3 = Boolean(activeTP?.tp3 || detailedRows.some(r => r.tp3Asli !== '' || r.tp3Konversi !== ''));
+    const showTp4 = Boolean(activeTP?.tp4 || detailedRows.some(r => r.tp4Asli !== '' || r.tp4Konversi !== ''));
+
+    const headers: string[] = [
       "No",
       "NIS",
       "Nama Siswa",
-      "TP 1 (Asli)",
-      "TP 1 (Konversi)",
-      "TP 2 (Asli)",
-      "TP 2 (Konversi)",
-      "TP 3 (Asli)",
-      "TP 3 (Konversi)",
-      "TP 4 (Asli)",
-      "TP 4 (Konversi)",
-      "Ujian (Asli)",
-      "Ujian (Konversi)",
-      "Nilai Akhir Rapor",
-      "Capaian Kompetensi"
+      "Asli TP1",
+      "Nilai TP1",
+      "Asli TP2",
+      "Nilai TP2"
     ];
+    if (showTp3) headers.push("Asli TP3", "Nilai TP3");
+    if (showTp4) headers.push("Asli TP4", "Nilai TP4");
+    if (isPstsPeriod) headers.push(pstsLabel);
+    headers.push("Asli Ujian", "Nilai Ujian", "Nilai Akhir", "Capaian Kompetensi");
 
-    const dataRows = detailedRows.map((r, i) => [
-      r.noAbsen,
-      r.student.nis || '-',
-      r.student.nama,
-      r.tp1Asli !== '' ? r.tp1Asli : '-',
-      r.tp1Konversi !== '' ? r.tp1Konversi : '-',
-      r.tp2Asli !== '' ? r.tp2Asli : '-',
-      r.tp2Konversi !== '' ? r.tp2Konversi : '-',
-      r.tp3Asli !== '' ? r.tp3Asli : '-',
-      r.tp3Konversi !== '' ? r.tp3Konversi : '-',
-      r.tp4Asli !== '' ? r.tp4Asli : '-',
-      r.tp4Konversi !== '' ? r.tp4Konversi : '-',
-      r.ujianAsli !== '' ? r.ujianAsli : '-',
-      r.ujianKonversi !== '' ? r.ujianKonversi : '-',
-      r.nilaiAkhir !== '' ? r.nilaiAkhir : '-',
-      r.capaian || '-'
-    ]);
+    const dataRows = detailedRows.map((r) => {
+      const row: (string | number)[] = [
+        r.noAbsen,
+        r.student.nis || '-',
+        r.student.nama,
+        r.tp1Asli !== '' ? r.tp1Asli : '-',
+        r.tp1Konversi !== '' ? r.tp1Konversi : '-',
+        r.tp2Asli !== '' ? r.tp2Asli : '-',
+        r.tp2Konversi !== '' ? r.tp2Konversi : '-'
+      ];
+      if (showTp3) {
+        row.push(r.tp3Asli !== '' ? r.tp3Asli : '-', r.tp3Konversi !== '' ? r.tp3Konversi : '-');
+      }
+      if (showTp4) {
+        row.push(r.tp4Asli !== '' ? r.tp4Asli : '-', r.tp4Konversi !== '' ? r.tp4Konversi : '-');
+      }
+      if (isPstsPeriod) {
+        row.push(r.nilaiPsts !== '' ? r.nilaiPsts : '-');
+      }
+      row.push(
+        r.ujianAsli !== '' ? r.ujianAsli : '-',
+        r.ujianKonversi !== '' ? r.ujianKonversi : '-',
+        r.nilaiAkhir !== '' ? r.nilaiAkhir : '-',
+        r.capaian || '-'
+      );
+      return row;
+    });
 
     const titleBlock = [
       ["SMP AL IRSYAD SURAKARTA - REKAPITULASI NILAI SISWA"],
@@ -808,23 +906,20 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
     const aoa = [...titleBlock, headers, ...dataRows];
     const ws = XLSX.utils.aoa_to_sheet(aoa);
 
-    ws['!cols'] = [
+    const cols: { wch: number }[] = [
       { wch: 6 },
       { wch: 14 },
       { wch: 28 },
       { wch: 12 },
-      { wch: 14 },
       { wch: 12 },
-      { wch: 14 },
       { wch: 12 },
-      { wch: 14 },
-      { wch: 12 },
-      { wch: 14 },
-      { wch: 12 },
-      { wch: 14 },
-      { wch: 16 },
-      { wch: 50 }
+      { wch: 12 }
     ];
+    if (showTp3) cols.push({ wch: 12 }, { wch: 12 });
+    if (showTp4) cols.push({ wch: 12 }, { wch: 12 });
+    if (isPstsPeriod) cols.push({ wch: 14 });
+    cols.push({ wch: 12 }, { wch: 12 }, { wch: 14 }, { wch: 50 });
+    ws['!cols'] = cols;
 
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, `Nilai_${activeKelas.nama}`);
@@ -841,20 +936,23 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
       }
 
       const headers: string[] = ["No", "Peringkat", "Kelas", "NIS", "Nama Siswa"];
-      if (viewMode === 'both' || viewMode === 'asli') headers.push("TP1 Asli");
-      if (viewMode === 'both' || viewMode === 'konversi') headers.push("TP1 Rapor");
-      if (viewMode === 'both' || viewMode === 'asli') headers.push("TP2 Asli");
-      if (viewMode === 'both' || viewMode === 'konversi') headers.push("TP2 Rapor");
+      if (viewMode === 'both' || viewMode === 'asli') headers.push("Asli TP1");
+      if (viewMode === 'both' || viewMode === 'konversi') headers.push("Nilai TP1");
+      if (viewMode === 'both' || viewMode === 'asli') headers.push("Asli TP2");
+      if (viewMode === 'both' || viewMode === 'konversi') headers.push("Nilai TP2");
       if (paralelPerMapelData.hasTp3) {
-        if (viewMode === 'both' || viewMode === 'asli') headers.push("TP3 Asli");
-        if (viewMode === 'both' || viewMode === 'konversi') headers.push("TP3 Rapor");
+        if (viewMode === 'both' || viewMode === 'asli') headers.push("Asli TP3");
+        if (viewMode === 'both' || viewMode === 'konversi') headers.push("Nilai TP3");
       }
       if (paralelPerMapelData.hasTp4) {
-        if (viewMode === 'both' || viewMode === 'asli') headers.push("TP4 Asli");
-        if (viewMode === 'both' || viewMode === 'konversi') headers.push("TP4 Rapor");
+        if (viewMode === 'both' || viewMode === 'asli') headers.push("Asli TP4");
+        if (viewMode === 'both' || viewMode === 'konversi') headers.push("Nilai TP4");
       }
-      if (viewMode === 'both' || viewMode === 'asli') headers.push("Ujian Asli");
-      if (viewMode === 'both' || viewMode === 'konversi') headers.push("Ujian Rapor");
+      if (isPstsPeriod) {
+        headers.push(pstsLabel);
+      }
+      if (viewMode === 'both' || viewMode === 'asli') headers.push("Asli Ujian");
+      if (viewMode === 'both' || viewMode === 'konversi') headers.push("Nilai Ujian");
       headers.push("Nilai Akhir");
 
       const dataRows = paralelPerMapelData.rows.map((r, idx) => {
@@ -876,6 +974,9 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
         if (paralelPerMapelData.hasTp4) {
           if (viewMode === 'both' || viewMode === 'asli') row.push(r.tp4Asli !== '' ? r.tp4Asli : '-');
           if (viewMode === 'both' || viewMode === 'konversi') row.push(r.tp4Konversi !== '' ? r.tp4Konversi : '-');
+        }
+        if (isPstsPeriod) {
+          row.push(r.nilaiPsts !== '' ? r.nilaiPsts : '-');
         }
         if (viewMode === 'both' || viewMode === 'asli') row.push(r.ujianAsli !== '' ? r.ujianAsli : '-');
         if (viewMode === 'both' || viewMode === 'konversi') row.push(r.ujianKonversi !== '' ? r.ujianKonversi : '-');
@@ -1727,24 +1828,24 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
                     {/* TP 1 */}
                     {(viewMode === 'both' || viewMode === 'asli') && (
                       <th className="py-3 px-2 text-center w-14 font-mono text-amber-900 bg-amber-50/60 border-r border-amber-100" title="Nilai Asli / Murni TP 1">
-                        TP1 Asli
+                        Asli TP1
                       </th>
                     )}
                     {(viewMode === 'both' || viewMode === 'konversi') && (
                       <th className="py-3 px-2 text-center w-14 font-mono text-emerald-900 bg-emerald-50/50 border-r border-emerald-100" title="Nilai Konversi / Rapor TP 1">
-                        TP1 Rapor
+                        Nilai TP1
                       </th>
                     )}
 
                     {/* TP 2 */}
                     {(viewMode === 'both' || viewMode === 'asli') && (
                       <th className="py-3 px-2 text-center w-14 font-mono text-amber-900 bg-amber-50/60 border-r border-amber-100" title="Nilai Asli / Murni TP 2">
-                        TP2 Asli
+                        Asli TP2
                       </th>
                     )}
                     {(viewMode === 'both' || viewMode === 'konversi') && (
                       <th className="py-3 px-2 text-center w-14 font-mono text-emerald-900 bg-emerald-50/50 border-r border-emerald-100" title="Nilai Konversi / Rapor TP 2">
-                        TP2 Rapor
+                        Nilai TP2
                       </th>
                     )}
 
@@ -1753,12 +1854,12 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
                       <>
                         {(viewMode === 'both' || viewMode === 'asli') && (
                           <th className="py-3 px-2 text-center w-14 font-mono text-amber-900 bg-amber-50/60 border-r border-amber-100" title="Nilai Asli / Murni TP 3">
-                            TP3 Asli
+                            Asli TP3
                           </th>
                         )}
                         {(viewMode === 'both' || viewMode === 'konversi') && (
                           <th className="py-3 px-2 text-center w-14 font-mono text-emerald-900 bg-emerald-50/50 border-r border-emerald-100" title="Nilai Konversi / Rapor TP 3">
-                            TP3 Rapor
+                            Nilai TP3
                           </th>
                         )}
                       </>
@@ -1769,26 +1870,33 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
                       <>
                         {(viewMode === 'both' || viewMode === 'asli') && (
                           <th className="py-3 px-2 text-center w-14 font-mono text-amber-900 bg-amber-50/60 border-r border-amber-100" title="Nilai Asli / Murni TP 4">
-                            TP4 Asli
+                            Asli TP4
                           </th>
                         )}
                         {(viewMode === 'both' || viewMode === 'konversi') && (
                           <th className="py-3 px-2 text-center w-14 font-mono text-emerald-900 bg-emerald-50/50 border-r border-emerald-100" title="Nilai Konversi / Rapor TP 4">
-                            TP4 Rapor
+                            Nilai TP4
                           </th>
                         )}
                       </>
                     )}
 
+                    {/* Nilai PSTS (for PSAS1 / PSAT) */}
+                    {isPstsPeriod && (
+                      <th className="py-3 px-2 text-center w-16 font-mono text-emerald-900 bg-emerald-50/45 border-r border-emerald-100" title="Nilai Raport PSTS sebelumnya yang ikut dirata-rata">
+                        {pstsLabel}
+                      </th>
+                    )}
+
                     {/* Ujian */}
                     {(viewMode === 'both' || viewMode === 'asli') && (
                       <th className="py-3 px-2 text-center w-14 font-mono text-amber-900 bg-amber-50/60 border-r border-amber-100" title="Nilai Asli / Murni Ujian">
-                        Ujian Asli
+                        Asli Ujian
                       </th>
                     )}
                     {(viewMode === 'both' || viewMode === 'konversi') && (
                       <th className="py-3 px-2 text-center w-14 font-mono text-emerald-900 bg-emerald-50/50 border-r border-emerald-100" title="Nilai Konversi / Rapor Ujian">
-                        Ujian Rapor
+                        Nilai Ujian
                       </th>
                     )}
 
@@ -1806,7 +1914,7 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
                 <tbody className="divide-y divide-slate-100 text-xs text-slate-700">
                   {detailedRows.length === 0 ? (
                     <tr>
-                      <td colSpan={14} className="py-12 text-center text-slate-400 italic">
+                      <td colSpan={20} className="py-12 text-center text-slate-400 italic">
                         Tidak ada data siswa ditemukan untuk kriteria filter yang dipilih.
                       </td>
                     </tr>
@@ -1881,6 +1989,13 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
                                 </td>
                               )}
                             </>
+                          )}
+
+                          {/* Nilai PSTS */}
+                          {isPstsPeriod && (
+                            <td className="py-2.5 px-2 text-center font-mono font-bold text-emerald-950 bg-emerald-50/25 border-r border-emerald-100">
+                              {row.nilaiPsts !== '' ? row.nilaiPsts : <span className="text-slate-300">-</span>}
+                            </td>
                           )}
 
                           {/* Ujian */}
@@ -1982,6 +2097,13 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
                             </td>
                           )}
                         </>
+                      )}
+
+                      {/* Nilai PSTS Average */}
+                      {isPstsPeriod && (
+                        <td className="py-3 px-2 text-center font-mono text-emerald-950 bg-emerald-100/60">
+                          {classStats.avgPsts > 0 ? classStats.avgPsts : '-'}
+                        </td>
                       )}
 
                       {/* Ujian Averages */}
@@ -2185,42 +2307,45 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
                       <th className="py-3 px-3 text-center w-24 border-r border-slate-100">NIS</th>
                       <th className="py-3 px-4 min-w-[180px] border-r border-slate-100">Nama Siswa</th>
                       {(viewMode === 'both' || viewMode === 'asli') && (
-                        <th className="py-3 px-2 text-center w-14 font-mono text-amber-900 bg-amber-50/60 border-r border-amber-100">TP1 Asli</th>
+                        <th className="py-3 px-2 text-center w-14 font-mono text-amber-900 bg-amber-50/60 border-r border-amber-100">Asli TP1</th>
                       )}
                       {(viewMode === 'both' || viewMode === 'konversi') && (
-                        <th className="py-3 px-2 text-center w-14 font-mono text-emerald-900 bg-emerald-50/50 border-r border-emerald-100">TP1 Rapor</th>
+                        <th className="py-3 px-2 text-center w-14 font-mono text-emerald-900 bg-emerald-50/50 border-r border-emerald-100">Nilai TP1</th>
                       )}
                       {(viewMode === 'both' || viewMode === 'asli') && (
-                        <th className="py-3 px-2 text-center w-14 font-mono text-amber-900 bg-amber-50/60 border-r border-amber-100">TP2 Asli</th>
+                        <th className="py-3 px-2 text-center w-14 font-mono text-amber-900 bg-amber-50/60 border-r border-amber-100">Asli TP2</th>
                       )}
                       {(viewMode === 'both' || viewMode === 'konversi') && (
-                        <th className="py-3 px-2 text-center w-14 font-mono text-emerald-900 bg-emerald-50/50 border-r border-emerald-100">TP2 Rapor</th>
+                        <th className="py-3 px-2 text-center w-14 font-mono text-emerald-900 bg-emerald-50/50 border-r border-emerald-100">Nilai TP2</th>
                       )}
                       {paralelPerMapelData.hasTp3 && (
                         <>
                           {(viewMode === 'both' || viewMode === 'asli') && (
-                            <th className="py-3 px-2 text-center w-14 font-mono text-amber-900 bg-amber-50/60 border-r border-amber-100">TP3 Asli</th>
+                            <th className="py-3 px-2 text-center w-14 font-mono text-amber-900 bg-amber-50/60 border-r border-amber-100">Asli TP3</th>
                           )}
                           {(viewMode === 'both' || viewMode === 'konversi') && (
-                            <th className="py-3 px-2 text-center w-14 font-mono text-emerald-900 bg-emerald-50/50 border-r border-emerald-100">TP3 Rapor</th>
+                            <th className="py-3 px-2 text-center w-14 font-mono text-emerald-900 bg-emerald-50/50 border-r border-emerald-100">Nilai TP3</th>
                           )}
                         </>
                       )}
                       {paralelPerMapelData.hasTp4 && (
                         <>
                           {(viewMode === 'both' || viewMode === 'asli') && (
-                            <th className="py-3 px-2 text-center w-14 font-mono text-amber-900 bg-amber-50/60 border-r border-amber-100">TP4 Asli</th>
+                            <th className="py-3 px-2 text-center w-14 font-mono text-amber-900 bg-amber-50/60 border-r border-amber-100">Asli TP4</th>
                           )}
                           {(viewMode === 'both' || viewMode === 'konversi') && (
-                            <th className="py-3 px-2 text-center w-14 font-mono text-emerald-900 bg-emerald-50/50 border-r border-emerald-100">TP4 Rapor</th>
+                            <th className="py-3 px-2 text-center w-14 font-mono text-emerald-900 bg-emerald-50/50 border-r border-emerald-100">Nilai TP4</th>
                           )}
                         </>
                       )}
+                      {isPstsPeriod && (
+                        <th className="py-3 px-2 text-center w-16 font-mono text-emerald-900 bg-emerald-50/45 border-r border-emerald-100">{pstsLabel}</th>
+                      )}
                       {(viewMode === 'both' || viewMode === 'asli') && (
-                        <th className="py-3 px-2 text-center w-14 font-mono text-amber-900 bg-amber-50/60 border-r border-amber-100">Ujian Asli</th>
+                        <th className="py-3 px-2 text-center w-14 font-mono text-amber-900 bg-amber-50/60 border-r border-amber-100">Asli Ujian</th>
                       )}
                       {(viewMode === 'both' || viewMode === 'konversi') && (
-                        <th className="py-3 px-2 text-center w-14 font-mono text-emerald-900 bg-emerald-50/50 border-r border-emerald-100">Ujian Rapor</th>
+                        <th className="py-3 px-2 text-center w-14 font-mono text-emerald-900 bg-emerald-50/50 border-r border-emerald-100">Nilai Ujian</th>
                       )}
                       <th className="py-3 px-3 text-center w-16 font-bold text-slate-900 bg-slate-100">Nilai Akhir</th>
                     </tr>
@@ -2228,7 +2353,7 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
                   <tbody className="divide-y divide-slate-100 text-xs text-slate-700">
                     {paralelPerMapelData.rows.length === 0 ? (
                       <tr>
-                        <td colSpan={16} className="py-12 text-center text-slate-400 italic">
+                        <td colSpan={18} className="py-12 text-center text-slate-400 italic">
                           Tidak ada data siswa pada Jenjang {paralelJenjangStr}.
                         </td>
                       </tr>
@@ -2273,6 +2398,11 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
                                 <td className="py-2.5 px-2 text-center font-mono font-bold text-emerald-800 bg-emerald-50/15 border-r border-emerald-50">{row.tp4Konversi !== '' ? row.tp4Konversi : '-'}</td>
                               )}
                             </>
+                          )}
+                          {isPstsPeriod && (
+                            <td className="py-2.5 px-2 text-center font-mono font-bold text-emerald-950 bg-emerald-50/20 border-r border-emerald-100">
+                              {row.nilaiPsts !== '' ? row.nilaiPsts : '-'}
+                            </td>
                           )}
                           {(viewMode === 'both' || viewMode === 'asli') && (
                             <td className="py-2.5 px-2 text-center font-mono text-amber-900 bg-amber-50/15 border-r border-amber-50">{row.ujianAsli !== '' ? row.ujianAsli : '-'}</td>
@@ -2414,14 +2544,27 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
               <tr style={{ backgroundColor: '#f1f5f9' }}>
                 <th style={{ width: '3%' }}>No</th>
                 <th style={{ width: '8%' }}>NIS</th>
-                <th style={{ width: '20%', textAlign: 'left' }}>Nama Siswa</th>
-                <th style={{ width: '7%' }}>TP1 Asli</th>
-                <th style={{ width: '7%' }}>TP1 Rapor</th>
-                <th style={{ width: '7%' }}>TP2 Asli</th>
-                <th style={{ width: '7%' }}>TP2 Rapor</th>
-                <th style={{ width: '7%' }}>Ujian Asli</th>
-                <th style={{ width: '7%' }}>Ujian Rapor</th>
-                <th style={{ width: '8%' }}>Nilai Akhir</th>
+                <th style={{ width: '18%', textAlign: 'left' }}>Nama Siswa</th>
+                <th style={{ width: '5%' }}>Asli TP1</th>
+                <th style={{ width: '5%' }}>Nilai TP1</th>
+                <th style={{ width: '5%' }}>Asli TP2</th>
+                <th style={{ width: '5%' }}>Nilai TP2</th>
+                {(activeTP?.tp3 || detailedRows.some(r => r.tp3Asli !== '' || r.tp3Konversi !== '')) && (
+                  <>
+                    <th style={{ width: '5%' }}>Asli TP3</th>
+                    <th style={{ width: '5%' }}>Nilai TP3</th>
+                  </>
+                )}
+                {(activeTP?.tp4 || detailedRows.some(r => r.tp4Asli !== '' || r.tp4Konversi !== '')) && (
+                  <>
+                    <th style={{ width: '5%' }}>Asli TP4</th>
+                    <th style={{ width: '5%' }}>Nilai TP4</th>
+                  </>
+                )}
+                {isPstsPeriod && <th style={{ width: '6%' }}>{pstsLabel}</th>}
+                <th style={{ width: '5%' }}>Asli Ujian</th>
+                <th style={{ width: '5%' }}>Nilai Ujian</th>
+                <th style={{ width: '6%' }}>Nilai Akhir</th>
                 <th style={{ textAlign: 'left' }}>Deskripsi Capaian</th>
               </tr>
             </thead>
@@ -2435,6 +2578,21 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
                   <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{row.tp1Konversi !== '' ? row.tp1Konversi : '-'}</td>
                   <td style={{ textAlign: 'center' }}>{row.tp2Asli !== '' ? row.tp2Asli : '-'}</td>
                   <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{row.tp2Konversi !== '' ? row.tp2Konversi : '-'}</td>
+                  {(activeTP?.tp3 || detailedRows.some(r => r.tp3Asli !== '' || r.tp3Konversi !== '')) && (
+                    <>
+                      <td style={{ textAlign: 'center' }}>{row.tp3Asli !== '' ? row.tp3Asli : '-'}</td>
+                      <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{row.tp3Konversi !== '' ? row.tp3Konversi : '-'}</td>
+                    </>
+                  )}
+                  {(activeTP?.tp4 || detailedRows.some(r => r.tp4Asli !== '' || r.tp4Konversi !== '')) && (
+                    <>
+                      <td style={{ textAlign: 'center' }}>{row.tp4Asli !== '' ? row.tp4Asli : '-'}</td>
+                      <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{row.tp4Konversi !== '' ? row.tp4Konversi : '-'}</td>
+                    </>
+                  )}
+                  {isPstsPeriod && (
+                    <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{row.nilaiPsts !== '' ? row.nilaiPsts : '-'}</td>
+                  )}
                   <td style={{ textAlign: 'center' }}>{row.ujianAsli !== '' ? row.ujianAsli : '-'}</td>
                   <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{row.ujianKonversi !== '' ? row.ujianKonversi : '-'}</td>
                   <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{row.nilaiAkhir !== '' ? row.nilaiAkhir : '-'}</td>
@@ -2447,6 +2605,21 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
                 <td style={{ textAlign: 'center' }}>{classStats.avgTp1Konv || '-'}</td>
                 <td style={{ textAlign: 'center' }}>{classStats.avgTp2Asli || '-'}</td>
                 <td style={{ textAlign: 'center' }}>{classStats.avgTp2Konv || '-'}</td>
+                {(activeTP?.tp3 || detailedRows.some(r => r.tp3Asli !== '' || r.tp3Konversi !== '')) && (
+                  <>
+                    <td style={{ textAlign: 'center' }}>{classStats.avgTp3Asli || '-'}</td>
+                    <td style={{ textAlign: 'center' }}>{classStats.avgTp3Konv || '-'}</td>
+                  </>
+                )}
+                {(activeTP?.tp4 || detailedRows.some(r => r.tp4Asli !== '' || r.tp4Konversi !== '')) && (
+                  <>
+                    <td style={{ textAlign: 'center' }}>{classStats.avgTp4Asli || '-'}</td>
+                    <td style={{ textAlign: 'center' }}>{classStats.avgTp4Konv || '-'}</td>
+                  </>
+                )}
+                {isPstsPeriod && (
+                  <td style={{ textAlign: 'center' }}>{classStats.avgPsts || '-'}</td>
+                )}
                 <td style={{ textAlign: 'center' }}>{classStats.avgUjianAsli || '-'}</td>
                 <td style={{ textAlign: 'center' }}>{classStats.avgUjianKonv || '-'}</td>
                 <td style={{ textAlign: 'center' }}>{classStats.avgNilaiAkhir || '-'}</td>
@@ -2546,24 +2719,25 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
                     <th style={{ width: '8%' }}>Kelas</th>
                     <th style={{ width: '9%' }}>NIS</th>
                     <th style={{ textAlign: 'left' }}>Nama Siswa</th>
-                    {(viewMode === 'both' || viewMode === 'asli') && <th style={{ width: '6%' }}>TP1 Asli</th>}
-                    {(viewMode === 'both' || viewMode === 'konversi') && <th style={{ width: '6%' }}>TP1 Rpr</th>}
-                    {(viewMode === 'both' || viewMode === 'asli') && <th style={{ width: '6%' }}>TP2 Asli</th>}
-                    {(viewMode === 'both' || viewMode === 'konversi') && <th style={{ width: '6%' }}>TP2 Rpr</th>}
+                    {(viewMode === 'both' || viewMode === 'asli') && <th style={{ width: '6%' }}>Asli TP1</th>}
+                    {(viewMode === 'both' || viewMode === 'konversi') && <th style={{ width: '6%' }}>Nilai TP1</th>}
+                    {(viewMode === 'both' || viewMode === 'asli') && <th style={{ width: '6%' }}>Asli TP2</th>}
+                    {(viewMode === 'both' || viewMode === 'konversi') && <th style={{ width: '6%' }}>Nilai TP2</th>}
                     {paralelPerMapelData.hasTp3 && (
                       <>
-                        {(viewMode === 'both' || viewMode === 'asli') && <th style={{ width: '6%' }}>TP3 Asli</th>}
-                        {(viewMode === 'both' || viewMode === 'konversi') && <th style={{ width: '6%' }}>TP3 Rpr</th>}
+                        {(viewMode === 'both' || viewMode === 'asli') && <th style={{ width: '6%' }}>Asli TP3</th>}
+                        {(viewMode === 'both' || viewMode === 'konversi') && <th style={{ width: '6%' }}>Nilai TP3</th>}
                       </>
                     )}
                     {paralelPerMapelData.hasTp4 && (
                       <>
-                        {(viewMode === 'both' || viewMode === 'asli') && <th style={{ width: '6%' }}>TP4 Asli</th>}
-                        {(viewMode === 'both' || viewMode === 'konversi') && <th style={{ width: '6%' }}>TP4 Rpr</th>}
+                        {(viewMode === 'both' || viewMode === 'asli') && <th style={{ width: '6%' }}>Asli TP4</th>}
+                        {(viewMode === 'both' || viewMode === 'konversi') && <th style={{ width: '6%' }}>Nilai TP4</th>}
                       </>
                     )}
-                    {(viewMode === 'both' || viewMode === 'asli') && <th style={{ width: '6%' }}>Ujian Asli</th>}
-                    {(viewMode === 'both' || viewMode === 'konversi') && <th style={{ width: '6%' }}>Ujian Rpr</th>}
+                    {isPstsPeriod && <th style={{ width: '6%' }}>{pstsLabel}</th>}
+                    {(viewMode === 'both' || viewMode === 'asli') && <th style={{ width: '6%' }}>Asli Ujian</th>}
+                    {(viewMode === 'both' || viewMode === 'konversi') && <th style={{ width: '6%' }}>Nilai Ujian</th>}
                     <th style={{ width: '7%' }}>Nilai Akhir</th>
                   </tr>
                 </thead>
@@ -2591,6 +2765,7 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
                           {(viewMode === 'both' || viewMode === 'konversi') && <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{row.tp4Konversi !== '' ? row.tp4Konversi : '-'}</td>}
                         </>
                       )}
+                      {isPstsPeriod && <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{row.nilaiPsts !== '' ? row.nilaiPsts : '-'}</td>}
                       {(viewMode === 'both' || viewMode === 'asli') && <td style={{ textAlign: 'center' }}>{row.ujianAsli !== '' ? row.ujianAsli : '-'}</td>}
                       {(viewMode === 'both' || viewMode === 'konversi') && <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{row.ujianKonversi !== '' ? row.ujianKonversi : '-'}</td>}
                       <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{row.nilaiAkhir !== '' ? row.nilaiAkhir : '-'}</td>
