@@ -295,19 +295,94 @@ export function GuruTP({ db, guruId, onUpdate }: GuruTPProps) {
     );
     const updatedTpList = [...filteredTp, newTpEntry];
 
+    // Jika TP3 atau TP4 dikosongkan/dihapus, bersihkan nilai TP3/TP4 yang sudah terlanjur tersimpan pada kelas & mapel ini
+    const clearTp3 = !newTpEntry.tp3;
+    const clearTp4 = !newTpEntry.tp4;
+    let cleanedGradesCount = 0;
+
+    let updatedNilaiList = db.nilaiSiswa;
+    if (clearTp3 || clearTp4) {
+      const targetStudentIds = new Set(
+        (activePeriod.snapshotSiswa || db.siswa)
+          .filter(s => activeAssignment.kelasIds.includes(s.kelasId))
+          .map(s => s.id)
+      );
+
+      let pstsPeriodId: string | null = null;
+      if (activePeriod.tipeUjian === 'PSAS1' || activePeriod.tipeUjian === 'PSAT') {
+        const targetTipe = activePeriod.tipeUjian === 'PSAS1' ? 'PSTS1' : 'PSTS2';
+        pstsPeriodId = db.periodList.find(
+          p => p.tahunAjaran === activePeriod.tahunAjaran && p.semester === activePeriod.semester && p.tipeUjian === targetTipe
+        )?.id || null;
+      }
+
+      updatedNilaiList = db.nilaiSiswa.map(n => {
+        if (n.periodeId !== activePeriod.id || n.mapelId !== activeAssignment.mapelId || !targetStudentIds.has(n.siswaId)) {
+          return n;
+        }
+        const needsTp3Clear = clearTp3 && (n.tp3NilaiAsli !== undefined || n.tp3Nilai !== undefined);
+        const needsTp4Clear = clearTp4 && (n.tp4NilaiAsli !== undefined || n.tp4Nilai !== undefined);
+        if (!needsTp3Clear && !needsTp4Clear) return n;
+
+        cleanedGradesCount++;
+        const nextTp3Asli = clearTp3 ? undefined : n.tp3NilaiAsli;
+        const nextTp3Nilai = clearTp3 ? undefined : n.tp3Nilai;
+        const nextTp4Asli = clearTp4 ? undefined : n.tp4NilaiAsli;
+        const nextTp4Nilai = clearTp4 ? undefined : n.tp4Nilai;
+
+        const validScores: number[] = [];
+        if (typeof n.tp1Nilai === 'number' && n.tp1Nilai > 0) validScores.push(n.tp1Nilai);
+        if (typeof n.tp2Nilai === 'number' && n.tp2Nilai > 0) validScores.push(n.tp2Nilai);
+        if (!clearTp3 && typeof nextTp3Nilai === 'number' && nextTp3Nilai > 0) validScores.push(nextTp3Nilai);
+        if (!clearTp4 && typeof nextTp4Nilai === 'number' && nextTp4Nilai > 0) validScores.push(nextTp4Nilai);
+        if (pstsPeriodId) {
+          const pstsRec = db.nilaiSiswa.find(p => p.id === `${pstsPeriodId}_${n.siswaId}_${activeAssignment.mapelId}`);
+          if (pstsRec && typeof pstsRec.nilaiAkhir === 'number' && pstsRec.nilaiAkhir > 0) {
+            validScores.push(pstsRec.nilaiAkhir);
+          }
+        }
+        if (typeof n.nilaiUjian === 'number' && n.nilaiUjian > 0) validScores.push(n.nilaiUjian);
+
+        const hasComponentInput =
+          (typeof n.tp1Nilai === 'number' && n.tp1Nilai > 0) ||
+          (typeof n.tp2Nilai === 'number' && n.tp2Nilai > 0) ||
+          (!clearTp3 && typeof nextTp3Nilai === 'number' && nextTp3Nilai > 0) ||
+          (!clearTp4 && typeof nextTp4Nilai === 'number' && nextTp4Nilai > 0) ||
+          (typeof n.nilaiUjian === 'number' && n.nilaiUjian > 0);
+
+        const nextNilaiAkhir = hasComponentInput && validScores.length > 0
+          ? Math.round(validScores.reduce((a, b) => a + b, 0) / validScores.length)
+          : n.nilaiAkhir;
+
+        return {
+          ...n,
+          tp3NilaiAsli: nextTp3Asli,
+          tp3Nilai: nextTp3Nilai,
+          tp4NilaiAsli: nextTp4Asli,
+          tp4Nilai: nextTp4Nilai,
+          nilaiAkhir: nextNilaiAkhir
+        };
+      });
+    }
+
     setIsSaving(true);
     setMessage("Sedang menyimpan Tujuan Pembelajaran ke database...");
 
     try {
       const res: any = await onUpdate({
         ...db,
-        tujuanPembelajaran: updatedTpList
+        tujuanPembelajaran: updatedTpList,
+        nilaiSiswa: updatedNilaiList
       });
 
+      const cleanupNote = cleanedGradesCount > 0
+        ? ` Sekaligus menghapus sisa nilai TP yang dinonaktifkan pada ${cleanedGradesCount} data siswa.`
+        : '';
+
       if (res?.queuedForSync) {
-        setMessage("Tujuan Pembelajaran berhasil disimpan lokal & antrean cloud aktif!");
+        setMessage(`Tujuan Pembelajaran berhasil disimpan lokal & antrean cloud aktif!${cleanupNote}`);
       } else {
-        setMessage("Tujuan Pembelajaran berhasil disimpan & disinkronkan ke Cloud!");
+        setMessage(`Tujuan Pembelajaran berhasil disimpan & disinkronkan ke Cloud!${cleanupNote}`);
       }
     } catch (err: any) {
       console.error("Gagal simpan TP:", err);

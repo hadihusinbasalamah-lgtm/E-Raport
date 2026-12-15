@@ -13,7 +13,7 @@ import {
   CheckSquare, FileSpreadsheet, Download, Printer, Search, Filter, 
   Users, BookOpen, GraduationCap, CheckCircle2, AlertTriangle, Clock, 
   ChevronDown, ChevronUp, Eye, EyeOff, Sparkles, ArrowRight, Info, 
-  Layers, RefreshCw, BarChart2, ShieldCheck, ArrowUpDown, Award, X, Loader2, Check
+  Layers, RefreshCw, BarChart2, ShieldCheck, ArrowUpDown, Award, X, Loader2, Check, Trash2
 } from 'lucide-react';
 
 interface AdminCekNilaiProps {
@@ -1143,6 +1143,104 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
   const [hasDismissedAdminApproval, setHasDismissedAdminApproval] = useState(false);
   const [isApplyingAdminApproval, setIsApplyingAdminApproval] = useState(false);
   const [adminApprovalMessage, setAdminApprovalMessage] = useState('');
+  const [isCleaningOrphanedTp, setIsCleaningOrphanedTp] = useState(false);
+
+  const hasOrphanedTp3 = useMemo(() => {
+    if (activeTP?.tp3?.trim()) return false;
+    return studentsInKelas.some(student => {
+      const rec = allNilai.find(
+        n => n.siswaId === student.id && n.mapelId === selectedMapelId && (n.periodeId === activePeriod?.id || !n.periodeId)
+      );
+      return Boolean(rec && (rec.tp3NilaiAsli !== undefined || rec.tp3Nilai !== undefined));
+    });
+  }, [activeTP, studentsInKelas, allNilai, selectedMapelId, activePeriod]);
+
+  const hasOrphanedTp4 = useMemo(() => {
+    if (activeTP?.tp4?.trim()) return false;
+    return studentsInKelas.some(student => {
+      const rec = allNilai.find(
+        n => n.siswaId === student.id && n.mapelId === selectedMapelId && (n.periodeId === activePeriod?.id || !n.periodeId)
+      );
+      return Boolean(rec && (rec.tp4NilaiAsli !== undefined || rec.tp4Nilai !== undefined));
+    });
+  }, [activeTP, studentsInKelas, allNilai, selectedMapelId, activePeriod]);
+
+  const hasOrphanedTp = hasOrphanedTp3 || hasOrphanedTp4;
+
+  const handleCleanupOrphanedTp = async () => {
+    if (!onUpdate || !activePeriod || !selectedMapelId || !hasOrphanedTp || isCleaningOrphanedTp) return;
+    setIsCleaningOrphanedTp(true);
+    try {
+      const clearTp3 = !activeTP?.tp3?.trim();
+      const clearTp4 = !activeTP?.tp4?.trim();
+      const updatedMap = new Map<string, NilaiSiswa>();
+
+      for (const student of studentsInKelas) {
+        const rec = allNilai.find(
+          n => n.siswaId === student.id && n.mapelId === selectedMapelId && (n.periodeId === activePeriod.id || !n.periodeId)
+        );
+        if (!rec) continue;
+
+        const needsTp3Clear = clearTp3 && (rec.tp3NilaiAsli !== undefined || rec.tp3Nilai !== undefined);
+        const needsTp4Clear = clearTp4 && (rec.tp4NilaiAsli !== undefined || rec.tp4Nilai !== undefined);
+        if (!needsTp3Clear && !needsTp4Clear) continue;
+
+        const nextTp3Asli = clearTp3 ? undefined : rec.tp3NilaiAsli;
+        const nextTp3Nilai = clearTp3 ? undefined : rec.tp3Nilai;
+        const nextTp4Asli = clearTp4 ? undefined : rec.tp4NilaiAsli;
+        const nextTp4Nilai = clearTp4 ? undefined : rec.tp4Nilai;
+
+        const validScores: number[] = [];
+        if (typeof rec.tp1Nilai === 'number' && rec.tp1Nilai > 0) validScores.push(rec.tp1Nilai);
+        if (typeof rec.tp2Nilai === 'number' && rec.tp2Nilai > 0) validScores.push(rec.tp2Nilai);
+        if (!clearTp3 && typeof nextTp3Nilai === 'number' && nextTp3Nilai > 0) validScores.push(nextTp3Nilai);
+        if (!clearTp4 && typeof nextTp4Nilai === 'number' && nextTp4Nilai > 0) validScores.push(nextTp4Nilai);
+        if (isPstsPeriod) {
+          const pstsVal = getPstsValue(student.id, selectedMapelId);
+          if (typeof pstsVal === 'number' && pstsVal > 0) validScores.push(pstsVal);
+        }
+        if (typeof rec.nilaiUjian === 'number' && rec.nilaiUjian > 0) validScores.push(rec.nilaiUjian);
+
+        const hasComponentInput =
+          (typeof rec.tp1Nilai === 'number' && rec.tp1Nilai > 0) ||
+          (typeof rec.tp2Nilai === 'number' && rec.tp2Nilai > 0) ||
+          (!clearTp3 && typeof nextTp3Nilai === 'number' && nextTp3Nilai > 0) ||
+          (!clearTp4 && typeof nextTp4Nilai === 'number' && nextTp4Nilai > 0) ||
+          (typeof rec.nilaiUjian === 'number' && rec.nilaiUjian > 0);
+
+        const nextNilaiAkhir = hasComponentInput && validScores.length > 0
+          ? Math.round(validScores.reduce((a, b) => a + b, 0) / validScores.length)
+          : rec.nilaiAkhir;
+
+        updatedMap.set(rec.id, {
+          ...rec,
+          tp3NilaiAsli: nextTp3Asli,
+          tp3Nilai: nextTp3Nilai,
+          tp4NilaiAsli: nextTp4Asli,
+          tp4Nilai: nextTp4Nilai,
+          nilaiAkhir: nextNilaiAkhir
+        });
+      }
+
+      if (updatedMap.size === 0) return;
+
+      const mergedNilai = (db.nilaiSiswa || []).map(n => updatedMap.get(n.id) || n);
+      await onUpdate({
+        ...db,
+        nilaiSiswa: mergedNilai
+      });
+
+      const removedLabels = [clearTp3 && hasOrphanedTp3 ? 'TP 3' : '', clearTp4 && hasOrphanedTp4 ? 'TP 4' : ''].filter(Boolean).join(' & ');
+      setAdminApprovalMessage(
+        `Berhasil menghapus nilai ${removedLabels} yang tersisa untuk ${updatedMap.size} siswa di Kelas ${activeKelas?.nama || ''} (${activeMapel?.nama || ''}) dan memperbarui Nilai Akhir.`
+      );
+    } catch (err) {
+      console.error('Gagal menghapus nilai TP3/TP4 tersisa:', err);
+      setAdminApprovalMessage('Gagal menghapus nilai TP 3 / TP 4 tersisa. Silakan coba kembali.');
+    } finally {
+      setIsCleaningOrphanedTp(false);
+    }
+  };
 
   React.useEffect(() => {
     if (pendingPerClassDiffs.length > 0 && !hasDismissedAdminApproval) {
@@ -1814,6 +1912,40 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
               )}
             </div>
           </div>
+
+          {hasOrphanedTp && onUpdate && (
+            <div className="p-4 bg-rose-50 border border-rose-200 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start sm:items-center gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5 sm:mt-0" />
+                <div className="text-xs text-rose-950 leading-snug">
+                  <span className="font-bold">
+                    Terdeteksi Nilai {[hasOrphanedTp3 ? 'TP 3' : '', hasOrphanedTp4 ? 'TP 4' : ''].filter(Boolean).join(' & ')} Tersisa di Database:
+                  </span>{' '}
+                  <span>
+                    Deskripsi {[hasOrphanedTp3 ? 'TP 3' : '', hasOrphanedTp4 ? 'TP 4' : ''].filter(Boolean).join(' & ')} sudah tidak aktif/dihapus oleh guru, namun angka nilainya masih tersimpan di database. Klik tombol di samping untuk menghapusnya.
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleCleanupOrphanedTp}
+                disabled={isCleaningOrphanedTp}
+                className="px-3.5 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white text-xs font-bold rounded-xl inline-flex items-center gap-1.5 shadow-2xs shrink-0 cursor-pointer self-start sm:self-auto"
+              >
+                {isCleaningOrphanedTp ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Menghapus...</span>
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Hapus Nilai {[hasOrphanedTp3 ? 'TP 3' : '', hasOrphanedTp4 ? 'TP 4' : ''].filter(Boolean).join(' & ')}</span>
+                  </>
+                )}
+              </button>
+            </div>
+          )}
 
           {/* MAIN DATA TABLE */}
           <div className="bg-white rounded-2xl border border-slate-100 shadow-sm overflow-hidden">

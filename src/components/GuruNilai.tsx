@@ -8,7 +8,7 @@ import * as XLSX from 'xlsx';
 import { SchemaDatabase, TujuanPembelajaran, NilaiSiswa, Siswa, formatTipeUjian } from '../types';
 import { 
   Edit3, CheckCircle, Save, Award, RefreshCw, Zap, Printer, X, AlertTriangle, 
-  Copy, Users, FileSpreadsheet, Download, Upload, Check, FileText, ArrowRight, Info, Loader2, RotateCcw
+  Copy, Users, FileSpreadsheet, Download, Upload, Check, FileText, ArrowRight, Info, Loader2, RotateCcw, Trash2
 } from 'lucide-react';
 import { compareKelasNama, parseKelasInfo } from '../utils/kelasOrder';
 import {
@@ -286,10 +286,16 @@ export function GuruNilai({ db, guruId, onUpdate }: GuruNilaiProps) {
         }
       }
 
+      const hasTp3Active = Boolean(tpRef?.tp3?.trim());
+      const hasTp4Active = Boolean(tpRef?.tp4?.trim());
       const tp1Asli = (existingGrade && existingGrade.tp1NilaiAsli !== undefined) ? existingGrade.tp1NilaiAsli : (existingGrade ? existingGrade.tp1Nilai : '');
       const tp2Asli = (existingGrade && existingGrade.tp2NilaiAsli !== undefined) ? existingGrade.tp2NilaiAsli : (existingGrade ? existingGrade.tp2Nilai : '');
-      const tp3Asli = (existingGrade && existingGrade.tp3NilaiAsli !== undefined) ? existingGrade.tp3NilaiAsli : ((existingGrade && existingGrade.tp3Nilai !== undefined) ? existingGrade.tp3Nilai : (tpRef?.tp3 ? '' : undefined));
-      const tp4Asli = (existingGrade && existingGrade.tp4NilaiAsli !== undefined) ? existingGrade.tp4NilaiAsli : ((existingGrade && existingGrade.tp4Nilai !== undefined) ? existingGrade.tp4Nilai : (tpRef?.tp4 ? '' : undefined));
+      const tp3Asli = hasTp3Active
+        ? ((existingGrade && existingGrade.tp3NilaiAsli !== undefined) ? existingGrade.tp3NilaiAsli : ((existingGrade && existingGrade.tp3Nilai !== undefined) ? existingGrade.tp3Nilai : ''))
+        : undefined;
+      const tp4Asli = hasTp4Active
+        ? ((existingGrade && existingGrade.tp4NilaiAsli !== undefined) ? existingGrade.tp4NilaiAsli : ((existingGrade && existingGrade.tp4Nilai !== undefined) ? existingGrade.tp4Nilai : ''))
+        : undefined;
       const ujianAsli = (existingGrade && existingGrade.nilaiUjianAsli !== undefined) ? existingGrade.nilaiUjianAsli : (existingGrade ? existingGrade.nilaiUjian : '');
       const existingNilaiRaport = (existingGrade && typeof existingGrade.nilaiAkhir === 'number' && existingGrade.nilaiAkhir > 0)
         ? existingGrade.nilaiAkhir
@@ -305,9 +311,13 @@ export function GuruNilai({ db, guruId, onUpdate }: GuruNilaiProps) {
         tp2NilaiAsli: tp2Asli,
         tp2Nilai: existingGrade ? existingGrade.tp2Nilai : '',
         tp3NilaiAsli: tp3Asli,
-        tp3Nilai: (existingGrade && existingGrade.tp3Nilai !== undefined) ? existingGrade.tp3Nilai : (tpRef?.tp3 ? '' : undefined),
+        tp3Nilai: hasTp3Active
+          ? ((existingGrade && existingGrade.tp3Nilai !== undefined) ? existingGrade.tp3Nilai : '')
+          : undefined,
         tp4NilaiAsli: tp4Asli,
-        tp4Nilai: (existingGrade && existingGrade.tp4Nilai !== undefined) ? existingGrade.tp4Nilai : (tpRef?.tp4 ? '' : undefined),
+        tp4Nilai: hasTp4Active
+          ? ((existingGrade && existingGrade.tp4Nilai !== undefined) ? existingGrade.tp4Nilai : '')
+          : undefined,
         nilaiUjianAsli: ujianAsli,
         nilaiUjian: existingGrade ? existingGrade.nilaiUjian : '',
         nilaiPsts: pstsVal,
@@ -432,6 +442,106 @@ export function GuruNilai({ db, guruId, onUpdate }: GuruNilaiProps) {
       activeTPs
     });
   }, [activeAssignment, grades, activeTPs]);
+
+  // Deteksi apakah masih ada nilai TP3/TP4 tersimpan di DB padahal deskripsi TP3/TP4 sudah dihapus
+  const orphanedStoredTpInfo = React.useMemo(() => {
+    if (!activeAssignment || !activePeriod) return { hasTp3: false, hasTp4: false, count: 0 };
+    const clearTp3 = !activeTPs?.tp3?.trim();
+    const clearTp4 = !activeTPs?.tp4?.trim();
+    if (!clearTp3 && !clearTp4) return { hasTp3: false, hasTp4: false, count: 0 };
+
+    let hasTp3 = false;
+    let hasTp4 = false;
+    let count = 0;
+    const rosterIds = new Set(
+      activePeriod.snapshotSiswa.filter(s => s.kelasId === activeAssignment.kelasId).map(s => s.id)
+    );
+    db.nilaiSiswa.forEach(n => {
+      if (n.periodeId !== activePeriod.id || n.mapelId !== activeAssignment.mapelId || !rosterIds.has(n.siswaId)) return;
+      const t3 = clearTp3 && (n.tp3NilaiAsli !== undefined || n.tp3Nilai !== undefined);
+      const t4 = clearTp4 && (n.tp4NilaiAsli !== undefined || n.tp4Nilai !== undefined);
+      if (t3 || t4) {
+        if (t3) hasTp3 = true;
+        if (t4) hasTp4 = true;
+        count++;
+      }
+    });
+    return { hasTp3, hasTp4, count };
+  }, [activeAssignment, activePeriod, activeTPs, db.nilaiSiswa]);
+
+  const handleCleanupStoredOrphanedTp = async () => {
+    if (!activeAssignment || !activePeriod || isSaving || orphanedStoredTpInfo.count === 0) return;
+    setIsSaving(true);
+    try {
+      const clearTp3 = !activeTPs?.tp3?.trim();
+      const clearTp4 = !activeTPs?.tp4?.trim();
+      const rosterIds = new Set(
+        activePeriod.snapshotSiswa.filter(s => s.kelasId === activeAssignment.kelasId).map(s => s.id)
+      );
+
+      let pstsPeriodId: string | null = null;
+      if (activePeriod.tipeUjian === 'PSAS1' || activePeriod.tipeUjian === 'PSAT') {
+        const targetTipe = activePeriod.tipeUjian === 'PSAS1' ? 'PSTS1' : 'PSTS2';
+        pstsPeriodId = db.periodList.find(
+          p => p.tahunAjaran === activePeriod.tahunAjaran && p.semester === activePeriod.semester && p.tipeUjian === targetTipe
+        )?.id || null;
+      }
+
+      const updatedNilaiList = db.nilaiSiswa.map(n => {
+        if (n.periodeId !== activePeriod.id || n.mapelId !== activeAssignment.mapelId || !rosterIds.has(n.siswaId)) {
+          return n;
+        }
+        const t3 = clearTp3 && (n.tp3NilaiAsli !== undefined || n.tp3Nilai !== undefined);
+        const t4 = clearTp4 && (n.tp4NilaiAsli !== undefined || n.tp4Nilai !== undefined);
+        if (!t3 && !t4) return n;
+
+        const nextTp3Asli = clearTp3 ? undefined : n.tp3NilaiAsli;
+        const nextTp3Nilai = clearTp3 ? undefined : n.tp3Nilai;
+        const nextTp4Asli = clearTp4 ? undefined : n.tp4NilaiAsli;
+        const nextTp4Nilai = clearTp4 ? undefined : n.tp4Nilai;
+
+        const validScores: number[] = [];
+        if (typeof n.tp1Nilai === 'number' && n.tp1Nilai > 0) validScores.push(n.tp1Nilai);
+        if (typeof n.tp2Nilai === 'number' && n.tp2Nilai > 0) validScores.push(n.tp2Nilai);
+        if (!clearTp3 && typeof nextTp3Nilai === 'number' && nextTp3Nilai > 0) validScores.push(nextTp3Nilai);
+        if (!clearTp4 && typeof nextTp4Nilai === 'number' && nextTp4Nilai > 0) validScores.push(nextTp4Nilai);
+        if (pstsPeriodId) {
+          const pstsRec = db.nilaiSiswa.find(p => p.id === `${pstsPeriodId}_${n.siswaId}_${activeAssignment.mapelId}`);
+          if (pstsRec && typeof pstsRec.nilaiAkhir === 'number' && pstsRec.nilaiAkhir > 0) validScores.push(pstsRec.nilaiAkhir);
+        }
+        if (typeof n.nilaiUjian === 'number' && n.nilaiUjian > 0) validScores.push(n.nilaiUjian);
+
+        const hasComponentInput =
+          (typeof n.tp1Nilai === 'number' && n.tp1Nilai > 0) ||
+          (typeof n.tp2Nilai === 'number' && n.tp2Nilai > 0) ||
+          (!clearTp3 && typeof nextTp3Nilai === 'number' && nextTp3Nilai > 0) ||
+          (!clearTp4 && typeof nextTp4Nilai === 'number' && nextTp4Nilai > 0) ||
+          (typeof n.nilaiUjian === 'number' && n.nilaiUjian > 0);
+
+        const nextNilaiAkhir = hasComponentInput && validScores.length > 0
+          ? Math.round(validScores.reduce((a, b) => a + b, 0) / validScores.length)
+          : n.nilaiAkhir;
+
+        return {
+          ...n,
+          tp3NilaiAsli: nextTp3Asli,
+          tp3Nilai: nextTp3Nilai,
+          tp4NilaiAsli: nextTp4Asli,
+          tp4Nilai: nextTp4Nilai,
+          nilaiAkhir: nextNilaiAkhir
+        };
+      });
+
+      await onUpdate({ ...db, nilaiSiswa: updatedNilaiList });
+      const labels = [orphanedStoredTpInfo.hasTp3 ? 'TP 3' : '', orphanedStoredTpInfo.hasTp4 ? 'TP 4' : ''].filter(Boolean).join(' & ');
+      setMessage(`Berhasil menghapus sisa nilai ${labels} untuk ${orphanedStoredTpInfo.count} siswa dari database.`);
+    } catch (err) {
+      console.error('Gagal membersihkan nilai TP lama:', err);
+      setMessage('Gagal membersihkan nilai TP lama. Silakan coba kembali.');
+    } finally {
+      setIsSaving(false);
+    }
+  };
 
   // Setujui & simpan konversi per kelas untuk data yang sebelumnya tersimpan dengan konversi per jenjang
   const handleApprovePerClassConversion = async () => {
@@ -1134,10 +1244,10 @@ export function GuruNilai({ db, guruId, onUpdate }: GuruNilaiProps) {
           tp1Nilai: g.tp1Nilai === '' ? 0 : g.tp1Nilai,
           tp2NilaiAsli: g.tp2NilaiAsli === '' ? 0 : g.tp2NilaiAsli,
           tp2Nilai: g.tp2Nilai === '' ? 0 : g.tp2Nilai,
-          tp3NilaiAsli: g.tp3NilaiAsli === '' || g.tp3NilaiAsli === undefined ? undefined : g.tp3NilaiAsli,
-          tp3Nilai: g.tp3Nilai === '' || g.tp3Nilai === undefined ? undefined : g.tp3Nilai,
-          tp4NilaiAsli: g.tp4NilaiAsli === '' || g.tp4NilaiAsli === undefined ? undefined : g.tp4NilaiAsli,
-          tp4Nilai: g.tp4Nilai === '' || g.tp4Nilai === undefined ? undefined : g.tp4Nilai,
+          tp3NilaiAsli: activeTPs?.tp3?.trim() && g.tp3NilaiAsli !== '' && g.tp3NilaiAsli !== undefined ? g.tp3NilaiAsli : undefined,
+          tp3Nilai: activeTPs?.tp3?.trim() && g.tp3Nilai !== '' && g.tp3Nilai !== undefined ? g.tp3Nilai : undefined,
+          tp4NilaiAsli: activeTPs?.tp4?.trim() && g.tp4NilaiAsli !== '' && g.tp4NilaiAsli !== undefined ? g.tp4NilaiAsli : undefined,
+          tp4Nilai: activeTPs?.tp4?.trim() && g.tp4Nilai !== '' && g.tp4Nilai !== undefined ? g.tp4Nilai : undefined,
           nilaiUjianAsli: g.nilaiUjianAsli === '' ? 0 : g.nilaiUjianAsli,
           nilaiUjian: g.nilaiUjian === '' ? 0 : g.nilaiUjian,
           nilaiAkhir: finalVal,
@@ -1513,6 +1623,32 @@ export function GuruNilai({ db, guruId, onUpdate }: GuruNilaiProps) {
             <div className="p-3 bg-emerald-50 text-emerald-800 border border-emerald-250 text-xs font-semibold rounded-xl flex items-center gap-1.5">
               <CheckCircle className="w-4 h-4 text-emerald-600" />
               {message}
+            </div>
+          )}
+
+          {/* Banner pembersihan sisa nilai TP3/TP4 yang deskripsinya sudah dihapus */}
+          {orphanedStoredTpInfo.count > 0 && (
+            <div className="px-4 py-3 rounded-xl border border-rose-200 bg-rose-50/90 text-rose-950 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start sm:items-center gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5 sm:mt-0" />
+                <div className="text-xs leading-snug">
+                  <span className="font-bold">
+                    Masih Ada Nilai {[orphanedStoredTpInfo.hasTp3 ? 'TP 3' : '', orphanedStoredTpInfo.hasTp4 ? 'TP 4' : ''].filter(Boolean).join(' & ')} Tersimpan di Database:
+                  </span>{' '}
+                  <span className="text-[11px] text-rose-900">
+                    Deskripsi TP tersebut sudah dihapus, namun nilai lama untuk {orphanedStoredTpInfo.count} siswa masih ada di database dan tampil di Cek Nilai Kelas.
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleCleanupStoredOrphanedTp}
+                disabled={isSaving}
+                className="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white text-xs font-bold rounded-lg inline-flex items-center gap-1.5 shadow-2xs shrink-0 cursor-pointer self-start sm:self-auto"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Hapus Nilai {[orphanedStoredTpInfo.hasTp3 ? 'TP 3' : '', orphanedStoredTpInfo.hasTp4 ? 'TP 4' : ''].filter(Boolean).join(' & ')} Lama
+              </button>
             </div>
           )}
 
