@@ -991,22 +991,76 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
         []
       ];
 
+      const sheetAoa = [...titleBlock, headers, ...dataRows];
       const wb = XLSX.utils.book_new();
-      const ws = XLSX.utils.aoa_to_sheet([...titleBlock, headers, ...dataRows]);
+      const ws = XLSX.utils.aoa_to_sheet(sheetAoa);
+
+      const cols: { wch: number }[] = [
+        { wch: 6 },
+        { wch: 11 },
+        { wch: 12 },
+        { wch: 15 },
+        { wch: 34 }
+      ];
+      if (viewMode === 'both' || viewMode === 'asli') cols.push({ wch: 13 });
+      if (viewMode === 'both' || viewMode === 'konversi') cols.push({ wch: 13 });
+      if (viewMode === 'both' || viewMode === 'asli') cols.push({ wch: 13 });
+      if (viewMode === 'both' || viewMode === 'konversi') cols.push({ wch: 13 });
+      if (paralelPerMapelData.hasTp3) {
+        if (viewMode === 'both' || viewMode === 'asli') cols.push({ wch: 13 });
+        if (viewMode === 'both' || viewMode === 'konversi') cols.push({ wch: 13 });
+      }
+      if (paralelPerMapelData.hasTp4) {
+        if (viewMode === 'both' || viewMode === 'asli') cols.push({ wch: 13 });
+        if (viewMode === 'both' || viewMode === 'konversi') cols.push({ wch: 13 });
+      }
+      if (isPstsPeriod) cols.push({ wch: 15 });
+      if (viewMode === 'both' || viewMode === 'asli') cols.push({ wch: 13 });
+      if (viewMode === 'both' || viewMode === 'konversi') cols.push({ wch: 13 });
+      cols.push({ wch: 14 });
+      ws['!cols'] = cols;
+      ws['!rows'] = sheetAoa.map((_, idx) => ({
+        hpt: idx === titleBlock.length ? 26 : 22
+      }));
+
       XLSX.utils.book_append_sheet(wb, ws, `Paralel_${paralelJenjangStr}`);
 
       const summaryHeaders = ["Kelas", "Guru Pengampu", "Jumlah Siswa", "Terisi", "Rerata Asli", "Rerata Rapor", "Min", "Max"];
-      const summaryRows = paralelPerMapelData.classSummaries.map(cs => [
-        cs.kelas.nama,
-        cs.teacherName,
-        cs.totalSiswa,
-        cs.gradedCount,
-        cs.avgAsli || '-',
-        cs.avgAkhir || '-',
-        cs.minAkhir || '-',
-        cs.maxAkhir || '-'
-      ]);
-      const wsSummary = XLSX.utils.aoa_to_sheet([summaryHeaders, ...summaryRows]);
+      const summaryRows = [
+        ...paralelPerMapelData.classSummaries.map(cs => [
+          cs.kelas.nama,
+          cs.teacherName,
+          cs.totalSiswa,
+          cs.gradedCount,
+          cs.avgAsli || '-',
+          cs.avgAkhir || '-',
+          cs.minAkhir || '-',
+          cs.maxAkhir || '-'
+        ]),
+        [
+          `Total Jenjang ${paralelJenjangStr}`,
+          '-',
+          paralelPerMapelData.overallStats.totalSiswa,
+          paralelPerMapelData.overallStats.gradedCount,
+          paralelPerMapelData.overallStats.avgAsli || '-',
+          paralelPerMapelData.overallStats.avgAkhir || '-',
+          paralelPerMapelData.overallStats.minAkhir || '-',
+          paralelPerMapelData.overallStats.maxAkhir || '-'
+        ]
+      ];
+      const summaryAoa = [summaryHeaders, ...summaryRows];
+      const wsSummary = XLSX.utils.aoa_to_sheet(summaryAoa);
+      wsSummary['!cols'] = [
+        { wch: 18 },
+        { wch: 30 },
+        { wch: 14 },
+        { wch: 12 },
+        { wch: 14 },
+        { wch: 14 },
+        { wch: 10 },
+        { wch: 10 }
+      ];
+      wsSummary['!rows'] = summaryAoa.map((_, idx) => ({ hpt: idx === 0 ? 26 : 22 }));
       XLSX.utils.book_append_sheet(wb, wsSummary, `Ringkasan_Kelas_${paralelJenjangStr}`);
 
       const safeMapel = activeMapel.nama.replace(/[^a-zA-Z0-9]/g, '_');
@@ -1038,14 +1092,40 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
         r.averageScore
       ]);
 
+      const avgRow = [
+        '',
+        '',
+        '',
+        '',
+        `Rerata Jenjang ${paralelJenjangStr}`,
+        ...paralelSubjects.map(m => paralelLegerData.subjectAverages[m.id] || '-'),
+        '-',
+        paralelLegerData.overallAverage || '-'
+      ];
+
       const titleBlock = [
         [`SMP AL IRSYAD SURAKARTA - LEGER & PERINGKAT PARALEL JENJANG ${paralelJenjangStr}`],
         [`Tahun Ajaran: ${activePeriod?.tahunAjaran || '-'} (${activePeriod?.semester || '-'})`, `Penilaian: ${formatTipeUjian(activePeriod?.tipeUjian) || '-'}`],
         []
       ];
 
+      const sheetAoa = [...titleBlock, headers, ...dataRows, avgRow];
       const wb = XLSX.utils.book_new();
-      const ws = XLSX.utils.aoa_to_sheet([...titleBlock, headers, ...dataRows]);
+      const ws = XLSX.utils.aoa_to_sheet(sheetAoa);
+      ws['!cols'] = [
+        { wch: 6 },
+        { wch: 16 },
+        { wch: 12 },
+        { wch: 15 },
+        { wch: 34 },
+        ...paralelSubjects.map(m => ({ wch: Math.max(14, Math.min(24, m.nama.length + 4)) })),
+        { wch: 13 },
+        { wch: 13 }
+      ];
+      ws['!rows'] = sheetAoa.map((_, idx) => ({
+        hpt: idx === titleBlock.length ? 28 : 22
+      }));
+
       XLSX.utils.book_append_sheet(wb, ws, `Peringkat_Paralel_${paralelJenjangStr}`);
       XLSX.writeFile(wb, `Hasil_Paralel_Semua_Mapel_Jenjang_${paralelJenjangStr}.xlsx`);
     }
@@ -1415,10 +1495,10 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
                   onClick={handleExportParalelExcel}
                   disabled={paralelMode === 'mapel' ? paralelPerMapelData.rows.length === 0 : paralelLegerData.rows.length === 0}
                   className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold rounded-xl text-xs flex items-center gap-1.5 shadow-2xs transition active:scale-95 cursor-pointer"
-                  title="Unduh hasil nilai paralel jenjang ke Excel"
+                  title="Unduh file Excel hasil nilai paralel jenjang agar mudah diedit"
                 >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Ekspor Excel</span>
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  <span>Cetak / Unduh Excel</span>
                 </button>
                 <button
                   type="button"
@@ -2376,15 +2456,27 @@ export function AdminCekNilai({ db, onUpdate, onNavigateToTab }: AdminCekNilaiPr
                   Mencakup {paralelClasses.length} kelas paralel ({paralelClasses.map(k => k.nama).join(', ') || '-'}) • Total {paralelStudents.length} siswa • Periode {activePeriod?.tahunAjaran} ({activePeriod?.semester} / {formatTipeUjian(activePeriod?.tipeUjian)})
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={handlePrintParalel}
-                disabled={paralelMode === 'mapel' ? paralelPerMapelData.rows.length === 0 : paralelLegerData.rows.length === 0}
-                className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold rounded-xl inline-flex items-center gap-1.5 shadow-xs active:scale-95 transition cursor-pointer shrink-0"
-              >
-                <Printer className="w-3.5 h-3.5" />
-                <span>Cetak Hasil Paralel Jenjang {paralelJenjangStr}</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleExportParalelExcel}
+                  disabled={paralelMode === 'mapel' ? paralelPerMapelData.rows.length === 0 : paralelLegerData.rows.length === 0}
+                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold rounded-xl inline-flex items-center gap-1.5 shadow-xs active:scale-95 transition cursor-pointer"
+                  title="Unduh file Excel hasil nilai paralel agar baris dan kolom mudah disesuaikan/diedit"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  <span>Cetak File Excel Paralel</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handlePrintParalel}
+                  disabled={paralelMode === 'mapel' ? paralelPerMapelData.rows.length === 0 : paralelLegerData.rows.length === 0}
+                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold rounded-xl inline-flex items-center gap-1.5 shadow-xs active:scale-95 transition cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Cetak Hasil Paralel Jenjang {paralelJenjangStr}</span>
+                </button>
+              </div>
             </div>
 
             {/* Ringkasan Komparasi Kelas dalam Jenjang */}
